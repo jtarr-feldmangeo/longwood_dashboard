@@ -107,7 +107,6 @@
     line-height: 1.5;
     z-index: 1000;
   }
-  .chart-point { cursor: pointer; }
 </style>
 </head>
 <body>
@@ -154,15 +153,15 @@ require([
       {
         prefixes: ["TMP-", "SWMP-", "PMP-"],
         series: [
-          { field: "DeltaElevation", label: "\u0394 Elevation", color: "#1a73e8" },
-          { field: "DeltaNorthing", label: "\u0394 Northing", color: "#d93025" },
-          { field: "DeltaEasting", label: "\u0394 Easting", color: "#188038" }
+          { field: "DeltaElevation", label: "Elevation", color: "#1a73e8" },
+          { field: "DeltaNorthing", label: "Northing", color: "#d93025" },
+          { field: "DeltaEasting", label: "Easting", color: "#188038" }
         ]
       },
       {
         prefixes: ["SMP-", "UMP-", "FMP-", "LC-"],
         series: [
-          { field: "DeltaElevation", label: "\u0394 Elevation", color: "#1a73e8" }
+          { field: "DeltaElevation", label: "Elevation", color: "#1a73e8" }
         ]
       }
     ]
@@ -340,7 +339,7 @@ require([
         query: {
           objectIds: objectId,
           relationshipId: CONFIG.relationshipId,
-          outFields: [CONFIG.readingDateField].concat(seriesFields).join(","),
+          outFields: "*",   // deltas, positions (Northing/Easting/Elevation) and IsBaseline
           orderByFields: CONFIG.readingDateField + " ASC",
           f: "json"
         },
@@ -356,12 +355,17 @@ require([
           seriesFields.forEach(function (f) {
             values[f] = rec.attributes[f];
           });
+          var a = rec.attributes;
           return {
-            date: new Date(rec.attributes[CONFIG.readingDateField]),
-            values: values
+            date: new Date(a[CONFIG.readingDateField]),
+            values: values,
+            isBaseline: a.IsBaseline === 1,
+            pos: { Northing: a.Northing, Easting: a.Easting, Elevation: a.Elevation }
           };
         });
       }
+      readings = readings.filter(function (r) { return !isNaN(r.date.getTime()); });
+      readings.sort(function (a, b) { return a.date - b.date; });
       stationReadings = readings;
       return fetchAllDistinctDates();
     }).then(function (allDates) {
@@ -379,57 +383,54 @@ require([
   }
 
   // ---- 3. Draw the chart as real, interactive SVG -- one line per series ----
+  //
+  // X axis: ordinal. Every distinct reading date in the whole table (which
+  // now includes each point's BASELINE date) gets one equal-width slot, so
+  // the axis simply grows as the project accumulates readings (built for
+  // ~4 years of weekly+ data). Hover uses the nearest reading to the cursor
+  // (not one tiny hit-target per dot), so it stays usable when slots are
+  // only a few pixels wide.
   function drawChart(readings, seriesList, station, allDates) {
     var W = containerEl.clientWidth || 1400;
-    var H = 260;
-    var padL = 55, padR = 20, padT = 34, padB = 45;
+    var H = 298;
+    var padL = 55, padR = 20, padT = 50, padB = 67;
     var yMin = CONFIG.yMin, yMax = CONFIG.yMax;
-    var baselineGap = 50;
 
     var n = readings.length;
     var totalSlots = Math.max(1, allDates.length);
     var plotW = W - padL - padR;
     var plotH = H - padT - padB;
     var axisY = H - padB;
-    var baselineX = padL;
-    var datesPlotW = plotW - baselineGap;
+    var slotW = plotW / totalSlots;
 
-    // Ordinal position: each reading's x is based on its RANK among every
-    // distinct reading date that exists anywhere in the table, not on
-    // actual elapsed time and not on how many readings THIS station has.
-    // 1st possible date -> 1/totalSlots across, 2nd -> 2/totalSlots, etc.
-    function globalSlotIndex(date) {
-      for (var i = 0; i < allDates.length; i++) {
-        if (sameDay(allDates[i], date)) { return i; }
-      }
-      return -1; // shouldn't happen if allDates truly is the full set
+    function dateKey(d) {
+      return d.getUTCFullYear() * 10000 + (d.getUTCMonth() + 1) * 100 + d.getUTCDate();
     }
-    function xForSlot(slotIndex) {
-      return padL + baselineGap + datesPlotW * (slotIndex + 1) / totalSlots;
-    }
-    function yForValue(v) {
-      return padT + plotH * (yMax - v) / (yMax - yMin);
-    }
+    var slotByKey = {};
+    allDates.forEach(function (d, i) { slotByKey[dateKey(d)] = i; });
+
+    function xForSlot(i) { return padL + slotW * (i + 0.5); }
+    function yForValue(v) { return padT + plotH * (yMax - v) / (yMax - yMin); }
     function clamp(v) {
       if (v === null || v === undefined) { return 0; }
-      if (v < yMin) { return yMin; }
-      if (v > yMax) { return yMax; }
-      return v;
+      return Math.max(yMin, Math.min(yMax, v));
     }
-    function fmt2(v) {
-      return (Math.round(v * 100) / 100).toFixed(2);
-    }
+    function isNum(v) { return v !== null && v !== undefined && !isNaN(v); }
+    function fmt2(v) { return (Math.round(v * 100) / 100).toFixed(2); }
     function fmtDate(d) {
       return (d.getUTCMonth() + 1) + "/" + d.getUTCDate() + "/" + String(d.getUTCFullYear()).slice(-2);
     }
 
-    // Precompute each reading's x position once (its slot among all
-    // possible dates); skip any reading whose date isn't found in
-    // allDates (shouldn't happen, but fail safe rather than mis-plot).
+    // Each reading's x (slot among all dates). Unknown date -> not plotted.
     var plotX = readings.map(function (r) {
-      var slot = globalSlotIndex(r.date);
-      return slot === -1 ? null : xForSlot(slot);
+      var slot = slotByKey[dateKey(r.date)];
+      return slot === undefined ? null : xForSlot(slot);
     });
+
+    var baselineReading = null;
+    for (var bi = 0; bi < n; bi++) {
+      if (readings[bi].isBaseline) { baselineReading = readings[bi]; break; }
+    }
 
     var svgNS = "http://www.w3.org/2000/svg";
     var svg = document.createElementNS(svgNS, "svg");
@@ -447,17 +448,10 @@ require([
 
     addEl("rect", { x: 0, y: 0, width: W, height: H, fill: "#ffffff" });
 
-    // Title -- top left, the selected station's name (e.g. "TMP-1"),
-    // slightly larger than the axis/tick labels.
+    // Title -- top left
     addEl("text", { x: padL, y: 20, "font-size": 15, "font-weight": "600", fill: "#222" }, station);
 
-    // Legend -- same row as the title, right-aligned to end exactly at
-    // the chart's right edge. Fixed display order: Delta Northing,
-    // Delta Easting, Delta Elevation -- filtered down to whichever of
-    // those this station's seriesList actually has, so Northing/Easting
-    // simply never appear on vertical-only points (they were never in
-    // seriesList to begin with for those stations). No swatch -- the
-    // label text itself is colored to match its line.
+    // Legend order: Northing, Easting, Elevation (only those this station has)
     var LEGEND_ORDER = ["DeltaNorthing", "DeltaEasting", "DeltaElevation"];
     var legendItems = [];
     LEGEND_ORDER.forEach(function (f) {
@@ -467,18 +461,11 @@ require([
     });
 
     if (legendItems.length > 0) {
-      var legendCharWidth = 7.2;
-      var legendItemGap = 16;
-
-      // First pass: walk the same increment logic used for rendering,
-      // just to find the total width, so the render pass starts at the
-      // exact x that lands the group's right edge on (W - padR).
-      var lxProbe = 0;
+      var legendCharWidth = 7.2, legendItemGap = 16, lxProbe = 0;
       for (var pi = 0; pi < legendItems.length; pi++) {
         lxProbe += legendItems[pi].label.length * legendCharWidth;
         if (pi < legendItems.length - 1) { lxProbe += legendItemGap; }
       }
-
       var lx = (W - padR) - lxProbe;
       legendItems.forEach(function (s) {
         addEl("text", { x: lx, y: 20, "font-size": 13, fill: s.color }, s.label);
@@ -486,12 +473,32 @@ require([
       });
     }
 
-    // Dashed gridlines every 0.01, baseline (0) solid + labeled
+    // Baseline summary line under the title, e.g.
+    //   Baseline = 38.25 ft  (set 5/7/26)
+    //   Baseline (N, E, Elev) = (5025.94, 5055.26, 99.84) ft  (set 6/1/26)
+    var POS_FIELDS = [
+      { key: "Northing", short: "N" },
+      { key: "Easting", short: "E" },
+      { key: "Elevation", short: "Elev" }
+    ];
+    if (baselineReading) {
+      var present = POS_FIELDS.filter(function (pf) { return isNum(baselineReading.pos[pf.key]); });
+      if (present.length === 1) {
+        addEl("text", { x: padL, y: 38, "font-size": 12, fill: "#555" },
+          "Baseline = " + fmt2(baselineReading.pos[present[0].key]) + " ft  (set " + fmtDate(baselineReading.date) + ")");
+      } else if (present.length > 1) {
+        addEl("text", { x: padL, y: 38, "font-size": 12, fill: "#555" },
+          "Baseline (" + present.map(function (pf) { return pf.short; }).join(", ") + ") = (" +
+          present.map(function (pf) { return fmt2(baselineReading.pos[pf.key]); }).join(", ") +
+          ") ft  (set " + fmtDate(baselineReading.date) + ")");
+      }
+    }
+
+    // Dashed gridlines every 0.01, zero line solid + labeled
     var step = 0.01;
     for (var gv = yMin; gv <= yMax + 0.0001; gv += step) {
       var gy = yForValue(gv);
-      var isBaseline = Math.abs(gv) < 0.0001;
-      if (isBaseline) {
+      if (Math.abs(gv) < 0.0001) {
         addEl("line", { x1: padL, y1: gy, x2: W - padR, y2: gy, stroke: "#999", "stroke-width": 1 });
         addEl("text", { x: 4, y: gy + 4, "font-size": 12, fill: "#333" }, "0.00");
       } else {
@@ -506,132 +513,128 @@ require([
     addEl("line", { x1: padL, y1: padT, x2: padL, y2: axisY, stroke: "#333" });
     addEl("line", { x1: padL, y1: axisY, x2: W - padR, y2: axisY, stroke: "#333" });
 
-    var baselineY = yForValue(0);
     var tickBottom = axisY + 10;
 
-    // Precompute, per reading, a tooltip PER SERIES -- series that share
-    // the exact same value at that reading (visually coincide on the
-    // chart) get stacked together into one tooltip; a series with a
-    // value unique to itself at that reading gets its own solo tooltip.
-    var tooltipsByIndex = [];
-    for (var idx = 0; idx < n; idx++) {
-      var valueGroups = {};
-      seriesList.forEach(function (s) {
-        var rv = readings[idx].values[s.field];
-        var key = (rv === null || rv === undefined) ? "null" : fmt2(rv);
-        if (!valueGroups[key]) { valueGroups[key] = []; }
-        valueGroups[key].push(s);
-      });
-      var perField = {};
-      seriesList.forEach(function (s) {
-        var rv = readings[idx].values[s.field];
-        var key = (rv === null || rv === undefined) ? "null" : fmt2(rv);
-        var group = valueGroups[key];
-        var lines = [fmtDate(readings[idx].date)];
-        group.forEach(function (gs) {
-          var grv = readings[idx].values[gs.field];
-          lines.push(gs.label + ": " + (grv === null || grv === undefined ? "n/a" : fmt2(grv) + " ft"));
-        });
-        perField[s.field] = lines.join("\n");
-      });
-      tooltipsByIndex.push(perField);
+    // X-axis labels: every possible reading date, thinned only when the
+    // axis gets dense (labels are 45-degree rotated, ~22 px apart minimum).
+    var maxLabels = Math.max(1, Math.floor(plotW / 22));
+    var labelInterval = Math.max(1, Math.ceil(totalSlots / maxLabels));
+    var lastShown = -1000;
+    var labeled = {};
+    for (var k = 0; k < totalSlots; k++) {
+      if (k % labelInterval === 0) { labeled[k] = true; lastShown = k; }
+    }
+    if (!labeled[totalSlots - 1] && (totalSlots - 1 - lastShown) >= labelInterval * 0.6) {
+      labeled[totalSlots - 1] = true;
+    }
+    for (var kk = 0; kk < totalSlots; kk++) {
+      var tx = xForSlot(kk);
+      if (labeled[kk]) {
+        addEl("line", { x1: tx, y1: axisY, x2: tx, y2: tickBottom, stroke: "#666" });
+        addEl("text", {
+          x: tx, y: tickBottom, dx: -2, dy: 5, "font-size": 12, fill: "#333",
+          "text-anchor": "end",
+          transform: "rotate(-45 " + tx + " " + tickBottom + ")"
+        }, fmtDate(allDates[kk]));
+      } else if (slotW >= 4) {
+        addEl("line", { x1: tx, y1: axisY, x2: tx, y2: axisY + 3, stroke: "#999" });
+      }
     }
 
-    // One line + set of points per series, all sharing the same baseline
-    // origin. Readings whose date wasn't found in allDates (plotX ===
-    // null) are skipped entirely -- no interpolation across the gap.
+    // Lines + dots. Dot size shrinks as the axis gets denser. The baseline
+    // reading is drawn as a hollow ring so it stands out as the starting
+    // point of each line.
+    var dotR = Math.max(1.5, Math.min(3.5, slotW * 0.4));
     seriesList.forEach(function (s) {
-      var pointsStr = baselineX + "," + baselineY + " ";
+      var pts = "";
       for (var i = 0; i < n; i++) {
         if (plotX[i] === null) { continue; }
-        var v = clamp(readings[i].values[s.field]);
-        pointsStr += plotX[i] + "," + yForValue(v) + " ";
+        var v = readings[i].values[s.field];
+        if (!isNum(v)) { continue; }
+        pts += plotX[i] + "," + yForValue(clamp(v)) + " ";
       }
-      addEl("polyline", { points: pointsStr, fill: "none", stroke: s.color, "stroke-width": 2 });
+      addEl("polyline", { points: pts, fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round" });
 
       for (var j = 0; j < n; j++) {
         if (plotX[j] === null) { continue; }
-        var rawValue = readings[j].values[s.field];
-        var cv = clamp(rawValue);
-        var cy = yForValue(cv);
-
-        addPointWithTooltip(plotX[j], cy, tooltipsByIndex[j][s.field], rawValue, s.color);
+        var raw = readings[j].values[s.field];
+        if (!isNum(raw)) { continue; }
+        var cy = yForValue(clamp(raw));
+        if (readings[j].isBaseline) {
+          addEl("circle", { cx: plotX[j], cy: cy, r: dotR + 1.5, fill: "#fff", stroke: s.color, "stroke-width": 2 });
+        } else {
+          var outlier = raw < yMin || raw > yMax;
+          addEl("circle", { cx: plotX[j], cy: cy, r: dotR, fill: outlier ? "#d93025" : s.color });
+        }
       }
     });
 
-    // Baseline point + tick/label (single, shared across all series)
-    addPointWithTooltip(baselineX, baselineY, "Baseline", null, "#333");
-    addEl("line", { x1: baselineX, y1: axisY, x2: baselineX, y2: tickBottom, stroke: "#666" });
-    addTickLabel(baselineX, tickBottom, "Baseline");
+    // ---- Hover: nearest reading to the cursor ----
+    var guide = addEl("line", { x1: 0, y1: padT, x2: 0, y2: axisY, stroke: "#888", "stroke-width": 1,
+                                "stroke-dasharray": "4,3", display: "none" });
+    var hiDots = legendItems.map(function (s) {
+      return addEl("circle", { cx: 0, cy: 0, r: dotR + 2.5, fill: "none", stroke: s.color, "stroke-width": 2, display: "none" });
+    });
 
-    // X-axis date tick labels for EVERY possible reading date (thinned if
-    // dense), not just the ones this station happens to have data for --
-    // the axis always shows the full reading timeline, so dates with no
-    // reading for this point still get a labeled tick.
-    var maxLabels = Math.max(1, Math.floor(datesPlotW / 35));
-    var labelInterval = Math.max(1, Math.ceil(allDates.length / maxLabels));
-    for (var k = 0; k < allDates.length; k++) {
-      var tx = xForSlot(k);
-      if (k % labelInterval === 0 || k === allDates.length - 1) {
-        addEl("line", { x1: tx, y1: axisY, x2: tx, y2: tickBottom, stroke: "#666" });
-        addTickLabel(tx, tickBottom, fmtDate(allDates[k]));
+    function tooltipFor(r) {
+      var lines = [fmtDate(r.date) + (r.isBaseline ? "  –  Baseline" : "")];
+      legendItems.forEach(function (s) {
+        var v = r.values[s.field];
+        lines.push("\u0394 " + s.label + ": " + (isNum(v) ? fmt2(v) + " ft" : "n/a"));
+      });
+      var posLines = [];
+      POS_FIELDS.forEach(function (pf) {
+        if (isNum(r.pos[pf.key])) { posLines.push(pf.key + " = " + fmt2(r.pos[pf.key])); }
+      });
+      if (posLines.length) { lines.push(""); lines = lines.concat(posLines); }
+      return lines.join("\n");
+    }
+
+    function hideHover() {
+      tooltipEl.style.display = "none";
+      guide.setAttribute("display", "none");
+      hiDots.forEach(function (d) { d.setAttribute("display", "none"); });
+    }
+
+    var overlay = addEl("rect", { x: padL, y: padT - 6, width: plotW, height: plotH + 12, fill: "transparent" });
+    overlay.style.cursor = "crosshair";
+    overlay.addEventListener("mousemove", function (evt) {
+      var box = svg.getBoundingClientRect();
+      var mx = evt.clientX - box.left;
+      var best = -1, bestDist = Infinity;
+      for (var i = 0; i < n; i++) {
+        if (plotX[i] === null) { continue; }
+        var dist = Math.abs(plotX[i] - mx);
+        if (dist < bestDist) { bestDist = dist; best = i; }
       }
-    }
+      if (best < 0 || bestDist > Math.max(14, slotW)) { hideHover(); return; }
 
-    function addTickLabel(x, y, text) {
-      addEl("text", {
-        x: x, y: y, dx: -2, dy: 5, "font-size": 12, fill: "#333",
-        "text-anchor": "end",
-        transform: "rotate(-45 " + x + " " + y + ")"
-      }, text);
-    }
-
-    function addPointWithTooltip(cx, cy, tooltipText, rawValue, color) {
-      var g = document.createElementNS(svgNS, "g");
-      g.setAttribute("class", "chart-point");
-
-      var isOutlier = rawValue !== null && rawValue !== undefined && (rawValue < yMin || rawValue > yMax);
-
-      var dot = document.createElementNS(svgNS, "circle");
-      dot.setAttribute("cx", cx);
-      dot.setAttribute("cy", cy);
-      dot.setAttribute("r", 3);
-      dot.setAttribute("fill", isOutlier ? "#d93025" : color);
-      g.appendChild(dot);
-
-      // Bigger invisible hit target -- easier to hover than a 3px dot
-      var hit = document.createElementNS(svgNS, "circle");
-      hit.setAttribute("cx", cx);
-      hit.setAttribute("cy", cy);
-      hit.setAttribute("r", 8);
-      hit.setAttribute("fill", "transparent");
-      g.appendChild(hit);
-
-      g.addEventListener("mouseenter", function (evt) {
-        tooltipEl.textContent = tooltipText;
-        tooltipEl.style.display = "block";
-        positionTooltip(evt);
-      });
-      g.addEventListener("mousemove", positionTooltip);
-      g.addEventListener("mouseleave", function () {
-        tooltipEl.style.display = "none";
+      var r = readings[best];
+      guide.setAttribute("x1", plotX[best]);
+      guide.setAttribute("x2", plotX[best]);
+      guide.setAttribute("display", "");
+      legendItems.forEach(function (s, idx) {
+        var v = r.values[s.field];
+        if (isNum(v)) {
+          hiDots[idx].setAttribute("cx", plotX[best]);
+          hiDots[idx].setAttribute("cy", yForValue(clamp(v)));
+          hiDots[idx].setAttribute("display", "");
+        } else {
+          hiDots[idx].setAttribute("display", "none");
+        }
       });
 
-      svg.appendChild(g);
-    }
+      tooltipEl.textContent = tooltipFor(r);
+      tooltipEl.style.display = "block";
+      positionTooltip(evt);
+    });
+    overlay.addEventListener("mouseleave", hideHover);
 
     function positionTooltip(evt) {
-      // Measure after the tooltip's content/visibility is set so
-      // offsetWidth reflects the current (possibly multi-line) text.
       var tw = tooltipEl.offsetWidth;
       var margin = 12;
       var overflowsRight = evt.clientX + margin + tw > window.innerWidth;
-
-      if (overflowsRight) {
-        tooltipEl.style.left = (evt.clientX - margin - tw) + "px";
-      } else {
-        tooltipEl.style.left = (evt.clientX + margin) + "px";
-      }
+      tooltipEl.style.left = (overflowsRight ? evt.clientX - margin - tw : evt.clientX + margin) + "px";
       tooltipEl.style.top = (evt.clientY - 24) + "px";
     }
 
