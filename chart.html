@@ -75,16 +75,16 @@
   html, body {
     margin: 0;
     padding: 0;
-    font-family: 'Avenir Next', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+    font-family: Calibri, Carlito, 'Segoe UI', Arial, sans-serif;
     background: #ffffff;
   }
   #status {
     padding: 40px 12px;
-    font-size: 16px;
-    color: #555;
+    font-size: 17px;
+    color: #3d4251;
     text-align: center;
   }
-  #status.error { color: #b00020; }
+  #status.error { color: #B74624; }
   #chart-container {
     width: 100%;
     padding-bottom: 18px;
@@ -97,9 +97,10 @@
   #tooltip {
     position: fixed;
     pointer-events: none;
-    background: #2b2b2b;
+    background: #2F3340;
     color: #fff;
-    font-size: 12px;
+    font-family: Calibri, Carlito, 'Segoe UI', Arial, sans-serif;
+    font-size: 14px;
     padding: 6px 10px;
     border-radius: 4px;
     display: none;
@@ -125,6 +126,17 @@ require([
   // =======================================================================
   // CONFIG
   // =======================================================================
+  // Chart palette. Theme colors: #2F3340 (slate), #B74624 (burnt orange),
+  // #F5D83E (yellow). Series lines use cool, slightly muted tones that stay
+  // clearly distinct from all three, readable on white, and easy to tell apart.
+  var C_TEXT = "#3d4251";      // body text, axes, tick marks
+  var C_TITLE = "#000000";     // chart heading
+  var C_GRID = "#d9dbe0";      // light tint of the body color, for gridlines
+  var C_NORTH = "#7A6AA8";     // violet
+  var C_EAST = "#3E8E7E";      // teal
+  var C_ELEV = "#3F7CAC";      // steel blue
+  var FONT = "Calibri, Carlito, 'Segoe UI', Arial, sans-serif";
+
   var CONFIG = {
     clientId: "jgNbpPNmIzybM5HZ",
     portalUrl: "https://www.arcgis.com",
@@ -155,15 +167,15 @@ require([
       {
         prefixes: ["TMP-", "SWMP-", "PMP-"],
         series: [
-          { field: "DeltaElevation", label: "Elevation", color: "#1a73e8" },
-          { field: "DeltaNorthing", label: "Northing", color: "#d93025" },
-          { field: "DeltaEasting", label: "Easting", color: "#188038" }
+          { field: "DeltaElevation", label: "Elevation", color: C_ELEV },
+          { field: "DeltaNorthing", label: "Northing", color: C_NORTH },
+          { field: "DeltaEasting", label: "Easting", color: C_EAST }
         ]
       },
       {
         prefixes: ["SMP-", "UMP-", "FMP-", "LC-"],
         series: [
-          { field: "DeltaElevation", label: "Elevation", color: "#1a73e8" }
+          { field: "DeltaElevation", label: "Elevation", color: C_ELEV }
         ]
       }
     ]
@@ -450,6 +462,7 @@ require([
     svg.setAttribute("width", W);
     svg.setAttribute("height", H);
     svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.setAttribute("font-family", FONT);
 
     function addEl(tag, attrs, text) {
       var el = document.createElementNS(svgNS, tag);
@@ -462,7 +475,7 @@ require([
     addEl("rect", { x: 0, y: 0, width: W, height: H, fill: "#ffffff" });
 
     // Title -- top left
-    addEl("text", { x: padL, y: 20, "font-size": 15, "font-weight": "600", fill: "#222" }, station);
+    addEl("text", { x: padL, y: 21, "font-size": 17, "font-weight": "bold", fill: C_TITLE }, station);
 
     // Legend order: Northing, Easting, Elevation (only those this station has)
     var LEGEND_ORDER = ["DeltaNorthing", "DeltaEasting", "DeltaElevation"];
@@ -474,15 +487,18 @@ require([
     });
 
     if (legendItems.length > 0) {
-      var legendCharWidth = 7.2, legendItemGap = 16, lxProbe = 0;
+      var legendItemGap = 16, lxProbe = 0;
+      var measureCtx = document.createElement("canvas").getContext("2d");
+      measureCtx.font = "14px " + FONT;
+      function labelWidth(t) { return measureCtx.measureText(t).width; }
       for (var pi = 0; pi < legendItems.length; pi++) {
-        lxProbe += legendItems[pi].label.length * legendCharWidth;
+        lxProbe += labelWidth(legendItems[pi].label);
         if (pi < legendItems.length - 1) { lxProbe += legendItemGap; }
       }
       var lx = (W - padR) - lxProbe;
       legendItems.forEach(function (s) {
-        addEl("text", { x: lx, y: 20, "font-size": 13, fill: s.color }, s.label);
-        lx += (s.label.length * legendCharWidth) + legendItemGap;
+        addEl("text", { x: lx, y: 21, "font-size": 14, "font-weight": "bold", fill: s.color }, s.label);
+        lx += labelWidth(s.label) + legendItemGap;
       });
     }
 
@@ -497,10 +513,10 @@ require([
     if (baselineReading) {
       var present = POS_FIELDS.filter(function (pf) { return isNum(baselineReading.pos[pf.key]); });
       if (present.length === 1) {
-        addEl("text", { x: padL, y: 38, "font-size": 12, fill: "#555" },
+        addEl("text", { x: padL, y: 39, "font-size": 13, fill: C_TEXT },
           "Baseline = " + fmt2(baselineReading.pos[present[0].key]) + " ft  (set " + fmtDate(baselineReading.date) + ")");
       } else if (present.length > 1) {
-        addEl("text", { x: padL, y: 38, "font-size": 12, fill: "#555" },
+        addEl("text", { x: padL, y: 39, "font-size": 13, fill: C_TEXT },
           "Baseline (" + present.map(function (pf) { return pf.short; }).join(", ") + ") = (" +
           present.map(function (pf) { return fmt2(baselineReading.pos[pf.key]); }).join(", ") +
           ") ft  (set " + fmtDate(baselineReading.date) + ")");
@@ -520,20 +536,20 @@ require([
       var gv = gi * gridStep;
       var gy = yForValue(gv);
       if (gi === 0) {
-        addEl("line", { x1: padL, y1: gy, x2: W - padR, y2: gy, stroke: "#999", "stroke-width": 1 });
-        addEl("text", { x: 4, y: gy + 4, "font-size": 12, fill: "#333" }, "0.00");
+        addEl("line", { x1: padL, y1: gy, x2: W - padR, y2: gy, stroke: C_TEXT, "stroke-width": 1 });
+        addEl("text", { x: 4, y: gy + 4, "font-size": 13, fill: C_TEXT }, "0.00");
       } else {
-        addEl("line", { x1: padL, y1: gy, x2: W - padR, y2: gy, stroke: "#ddd", "stroke-width": 1, "stroke-dasharray": "3,3" });
+        addEl("line", { x1: padL, y1: gy, x2: W - padR, y2: gy, stroke: C_GRID, "stroke-width": 1, "stroke-dasharray": "3,3" });
         var showLabel = gridStep === 0.01
           ? (Math.abs(gi) === gridCount)
           : (gi % labelEvery === 0 || Math.abs(gi) === gridCount);
-        if (showLabel) { addEl("text", { x: 4, y: gy + 4, "font-size": 12, fill: "#333" }, fmt2(gv)); }
+        if (showLabel) { addEl("text", { x: 4, y: gy + 4, "font-size": 13, fill: C_TEXT }, fmt2(gv)); }
       }
     }
 
     // Axes
-    addEl("line", { x1: padL, y1: padT, x2: padL, y2: axisY, stroke: "#333" });
-    addEl("line", { x1: padL, y1: axisY, x2: W - padR, y2: axisY, stroke: "#333" });
+    addEl("line", { x1: padL, y1: padT, x2: padL, y2: axisY, stroke: C_TEXT });
+    addEl("line", { x1: padL, y1: axisY, x2: W - padR, y2: axisY, stroke: C_TEXT });
 
     var tickBottom = axisY + 10;
 
@@ -552,14 +568,14 @@ require([
     for (var kk = 0; kk < totalSlots; kk++) {
       var tx = xForSlot(kk);
       if (labeled[kk]) {
-        addEl("line", { x1: tx, y1: axisY, x2: tx, y2: tickBottom, stroke: "#666" });
+        addEl("line", { x1: tx, y1: axisY, x2: tx, y2: tickBottom, stroke: C_TEXT });
         addEl("text", {
-          x: tx, y: tickBottom, dx: -2, dy: 5, "font-size": 12, fill: "#333",
+          x: tx, y: tickBottom, dx: -2, dy: 5, "font-size": 13, fill: C_TEXT,
           "text-anchor": "end",
           transform: "rotate(-45 " + tx + " " + tickBottom + ")"
         }, fmtDate(allDates[kk]));
       } else if (slotW >= 4) {
-        addEl("line", { x1: tx, y1: axisY, x2: tx, y2: axisY + 3, stroke: "#999" });
+        addEl("line", { x1: tx, y1: axisY, x2: tx, y2: axisY + 3, stroke: C_TEXT, "stroke-opacity": 0.5 });
       }
     }
 
@@ -586,13 +602,13 @@ require([
           addEl("circle", { cx: plotX[j], cy: cy, r: dotR + 1.5, fill: "#fff", stroke: s.color, "stroke-width": 2 });
         } else {
           var outlier = raw < yMin || raw > yMax;
-          addEl("circle", { cx: plotX[j], cy: cy, r: dotR, fill: outlier ? "#d93025" : s.color });
+          addEl("circle", { cx: plotX[j], cy: cy, r: dotR, fill: outlier ? "#B74624" : s.color });
         }
       }
     });
 
     // ---- Hover: nearest reading to the cursor ----
-    var guide = addEl("line", { x1: 0, y1: padT, x2: 0, y2: axisY, stroke: "#888", "stroke-width": 1,
+    var guide = addEl("line", { x1: 0, y1: padT, x2: 0, y2: axisY, stroke: C_TEXT, "stroke-opacity": 0.6, "stroke-width": 1,
                                 "stroke-dasharray": "4,3", display: "none" });
     var hiDots = legendItems.map(function (s) {
       return addEl("circle", { cx: 0, cy: 0, r: dotR + 2.5, fill: "none", stroke: s.color, "stroke-width": 2, display: "none" });
