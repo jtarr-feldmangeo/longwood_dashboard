@@ -130,8 +130,10 @@ require([
     portalUrl: "https://www.arcgis.com",
     stationField: "Station",
     readingDateField: "ReadingDate",
-    yMin: -0.05,
-    yMax: 0.05,
+    // Default vertical range is +/- yRangeStep (ft). If any plotted delta is
+    // larger, the range grows symmetrically in yRangeStep increments
+    // (+/-0.10, +/-0.15, ...) until every delta fits.
+    yRangeStep: 0.05,
 
     // The one merged points layer + its one relationship to the merged
     // readings table.
@@ -394,9 +396,20 @@ require([
     var W = containerEl.clientWidth || 1400;
     var H = 298;
     var padL = 55, padR = 20, padT = 50, padB = 67;
-    var yMin = CONFIG.yMin, yMax = CONFIG.yMax;
-
     var n = readings.length;
+
+    // Dynamic y range: default +/-0.05, bumped by 0.05 until all deltas fit.
+    var maxAbs = 0;
+    readings.forEach(function (r) {
+      seriesList.forEach(function (sr) {
+        var v = r.values[sr.field];
+        if (v !== null && v !== undefined && !isNaN(v)) { maxAbs = Math.max(maxAbs, Math.abs(v)); }
+      });
+    });
+    var rangeSteps = Math.max(1, Math.ceil(maxAbs / CONFIG.yRangeStep - 1e-9));
+    var yMax = Math.round(rangeSteps * CONFIG.yRangeStep * 100) / 100;
+    var yMin = -yMax;
+
     var totalSlots = Math.max(1, allDates.length);
     var plotW = W - padL - padR;
     var plotH = H - padT - padB;
@@ -494,18 +507,27 @@ require([
       }
     }
 
-    // Dashed gridlines every 0.01, zero line solid + labeled
-    var step = 0.01;
-    for (var gv = yMin; gv <= yMax + 0.0001; gv += step) {
+    // Gridlines: every 0.01 on the default +/-0.05 range (labels at the ends
+    // and zero); every 0.05 once the range has grown, labeled as often as
+    // the vertical space allows.
+    var gridStep = yMax <= CONFIG.yRangeStep + 1e-9 ? 0.01 : CONFIG.yRangeStep;
+    var gridCount = Math.round(yMax / gridStep);
+    var labelEvery = 1;
+    if (gridStep !== 0.01) {
+      while ((2 * gridCount / labelEvery) * 16 > plotH) { labelEvery++; }
+    }
+    for (var gi = -gridCount; gi <= gridCount; gi++) {
+      var gv = gi * gridStep;
       var gy = yForValue(gv);
-      if (Math.abs(gv) < 0.0001) {
+      if (gi === 0) {
         addEl("line", { x1: padL, y1: gy, x2: W - padR, y2: gy, stroke: "#999", "stroke-width": 1 });
         addEl("text", { x: 4, y: gy + 4, "font-size": 12, fill: "#333" }, "0.00");
       } else {
         addEl("line", { x1: padL, y1: gy, x2: W - padR, y2: gy, stroke: "#ddd", "stroke-width": 1, "stroke-dasharray": "3,3" });
-        if (Math.abs(gv - yMin) < 0.0001 || Math.abs(gv - yMax) < 0.0001) {
-          addEl("text", { x: 4, y: gy + 4, "font-size": 12, fill: "#333" }, fmt2(gv));
-        }
+        var showLabel = gridStep === 0.01
+          ? (Math.abs(gi) === gridCount)
+          : (gi % labelEvery === 0 || Math.abs(gi) === gridCount);
+        if (showLabel) { addEl("text", { x: 4, y: gy + 4, "font-size": 12, fill: "#333" }, fmt2(gv)); }
       }
     }
 
