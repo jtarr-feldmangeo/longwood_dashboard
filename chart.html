@@ -132,6 +132,691 @@ require([
   var C_TEXT = "#3d4251";      // body text, axes, tick marks
   var C_TITLE = "#000000";     // chart heading
   var C_GRID = "#d9dbe0";      // light tint of the body color, for gridlines
+  var C_NORTH = "#8E3FB5";     // purple
+  var C_EAST = "#2E9E4F";      // green
+  var C_ELEV = "#1F6FD1";      // blue
+  var FONT = "Calibri, Carlito, 'Segoe UI', Arial, sans-serif";
+
+  var CONFIG = {
+    clientId: "jgNbpPNmIzybM5HZ",
+    portalUrl: "https://www.arcgis.com",
+    stationField: "Station",
+    readingDateField: "ReadingDate",
+    // Default vertical range is +/- yRangeStep (ft). If any plotted delta is
+    // larger, the range grows symmetrically in yRangeStep increments
+    // (+/-0.10, +/-0.15, ...) until every delta fits.
+    yRangeStep: 0.05,
+
+    // The one merged points layer + its one relationship to the merged
+    // readings table.
+    pointsLayerUrl: "https://services3.arcgis.com/W9pAkEJR9WoiNAM1/arcgis/rest/services/DMP_2600389/FeatureServer/0",
+    relationshipId: 0,
+
+    // The readings table itself (same service, sibling layer index --
+    // confirmed as index 1 from the REST directory's "Tables: DefmonReadings (1)").
+    // Needed separately from pointsLayerUrl to query the full set of
+    // distinct reading dates across ALL stations, for the ordinal x-axis.
+    readingsTableUrl: "https://services3.arcgis.com/W9pAkEJR9WoiNAM1/arcgis/rest/services/DMP_2600389/FeatureServer/1",
+
+    // Which delta fields to plot as separate lines, chosen by matching
+    // the station's prefix. First matching rule wins; order matters if
+    // prefixes could ever overlap (they don't currently). Labels use
+    // "Delta <direction>" phrasing (e.g. "Delta Easting"), not
+    // "<direction> Delta".
+    seriesRules: [
+      {
+        prefixes: ["TMP-", "SWMP-", "PMP-"],
+        series: [
+          { field: "DeltaElevation", label: "Elevation", color: C_ELEV },
+          { field: "DeltaNorthing", label: "Northing", color: C_NORTH },
+          { field: "DeltaEasting", label: "Easting", color: C_EAST }
+        ]
+      },
+      {
+        prefixes: ["SMP-", "UMP-", "FMP-", "LC-"],
+        series: [
+          { field: "DeltaElevation", label: "Elevation", color: C_ELEV }
+        ]
+      }
+    ]
+  };
+  // =======================================================================
+
+  var statusEl = document.getElementById("status");
+  var containerEl = document.getElementById("chart-container");
+  var tooltipEl = document.getElementById("tooltip");
+
+  function setStatus(msg, isError) {
+    statusEl.textContent = msg;
+    statusEl.className = isError ? "error" : "";
+    statusEl.style.display = msg ? "block" : "none";
+  }
+
+  function getStationParam() {
+    var params = new URLSearchParams(window.location.search);
+    return params.get("station");
+  }
+
+  // Auto-detect which series list applies to a station, by prefix.
+  function resolveSeries(station) {
+    var upper = station.toUpperCase();
+    for (var i = 0; i < CONFIG.seriesRules.length; i++) {
+      var rule = CONFIG.seriesRules[i];
+      for (var j = 0; j < rule.prefixes.length; j++) {
+        if (upper.indexOf(rule.prefixes[j].toUpperCase()) === 0) {
+          return rule.series;
+        }
+      }
+    }
+    return null;
+  }
+
+  function sameDay(d1, d2) {
+    return d1.getUTCFullYear() === d2.getUTCFullYear() &&
+           d1.getUTCMonth() === d2.getUTCMonth() &&
+           d1.getUTCDate() === d2.getUTCDate();
+  }
+
+  // ---- 1. Sign in ----
+  //
+  // Selecting a different point on the map changes the Embed widget's URL
+  // (?station=X), which reloads this page from scratch -- so without
+  // manual persistence, IdentityManager forgets the sign-in every single
+  // time and re-prompts. Esri's IdentityManager does NOT persist across
+  // page loads by default; the documented pattern is to serialize its
+  // state (toJSON()) into localStorage after signing in, and restore it
+  // (initialize()) before the next sign-in check. This means the user
+  // still sees one popup the very first time, but subsequent point
+  // selections reuse that same signed-in session silently.
+  var STORAGE_KEY = "defmon_chart_identity";
+
+  try {
+    var savedIdentity = localStorage.getItem(STORAGE_KEY);
+    if (savedIdentity) {
+      esriId.initialize(JSON.parse(savedIdentity));
+    }
+  } catch (e) {
+    // Corrupt/unreadable saved state -- fall through to a normal sign-in.
+  }
+
+  function persistIdentity() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(esriId.toJSON()));
+    } catch (e) {
+      // localStorage unavailable (private browsing, quota, etc.) --
+      // sign-in still works, it just won't survive a reload.
+    }
+  }
+
+  var oauthInfo = new OAuthInfo({
+    appId: CONFIG.clientId,
+    portalUrl: CONFIG.portalUrl,
+    // popup:true -- yes, this means a popup window and the extra
+    // click-through when a fresh sign-in is needed. That's a real but
+    // minor annoyance, and it's the tradeoff kept deliberately: the
+    // popup:false / redirect flow was tried and reverted because it
+    // breaks in Firefox by default (Enhanced Tracking Protection blocks
+    // the storage access an iframed OAuth redirect needs to complete --
+    // same failure mode documented for other apps' "sign in with
+    // redirect" flows, not fixable from this file) and did not work
+    // through Field Maps' embedded view either. Popup keeps the parent
+    // Experience Builder page intact and is the more broadly compatible
+    // choice across browsers/embedding contexts. Combined with the
+    // localStorage persistence above, this should still only be visible
+    // once every ~2 weeks (the default token expiration) per browser,
+    // not on every point selection.
+    popup: true,
+    flowType: "auto"       // uses PKCE auth-code flow where supported
+  });
+  esriId.registerOAuthInfos([oauthInfo]);
+
+  esriId.checkSignInStatus(CONFIG.portalUrl + "/sharing")
+    .then(function () {
+      persistIdentity();
+      onSignedIn();
+    })
+    .catch(function () {
+      setStatus("Sign in with your ArcGIS account to view this deformation chart.");
+      esriId.getCredential(CONFIG.portalUrl + "/sharing")
+        .then(function () {
+          persistIdentity();
+          onSignedIn();
+        })
+        .catch(function (err) {
+          setStatus("Sign-in failed: " + (err && err.message ? err.message : err), true);
+        });
+    });
+
+  function onSignedIn() {
+    var station = getStationParam();
+    if (!station) {
+      setStatus("Select a monitoring point on the map to view its deformation data.");
+      return;
+    }
+
+    var series = resolveSeries(station);
+    if (!series) {
+      setStatus("Station '" + station + "' doesn't match any configured prefix -- " +
+                 "check CONFIG.seriesRules.", true);
+      return;
+    }
+
+    setStatus("Loading readings for " + station + "\u2026");
+    loadReadings(station, series);
+  }
+
+  // ---- 2. Look up the point's OBJECTID, its related readings, AND the
+  //         full set of distinct reading dates across the whole table ----
+  function fetchAllDistinctDates() {
+    return esriRequest(CONFIG.readingsTableUrl + "/query", {
+      query: {
+        where: "1=1",
+        outFields: CONFIG.readingDateField,
+        returnDistinctValues: true,
+        orderByFields: CONFIG.readingDateField + " ASC",
+        f: "json"
+      },
+      responseType: "json"
+    }).then(function (response) {
+      var features = (response.data && response.data.features) || [];
+      return features
+        .map(function (f) { return new Date(f.attributes[CONFIG.readingDateField]); })
+        .filter(function (d) { return !isNaN(d.getTime()); });
+    }).catch(function () {
+      // If this fails for any reason, fall back to an empty list --
+      // drawChart() falls back to just this station's own dates.
+      return [];
+    });
+  }
+
+  function loadReadings(station, series) {
+    var whereClause = CONFIG.stationField + " = '" + station.replace(/'/g, "''") + "'";
+    var seriesFields = series.map(function (s) { return s.field; });
+    var stationReadings = null;
+
+    esriRequest(CONFIG.pointsLayerUrl + "/query", {
+      query: {
+        where: whereClause,
+        outFields: "OBJECTID",
+        f: "json"
+      },
+      responseType: "json"
+    }).then(function (response) {
+      var features = response.data && response.data.features;
+      if (!features || features.length === 0) {
+        setStatus("No point found for station '" + station + "'.", true);
+        return null;
+      }
+      var objectId = features[0].attributes.OBJECTID;
+
+      return esriRequest(CONFIG.pointsLayerUrl + "/queryRelatedRecords", {
+        query: {
+          objectIds: objectId,
+          relationshipId: CONFIG.relationshipId,
+          outFields: "*",   // deltas, positions (Northing/Easting/Elevation) and IsBaseline
+          orderByFields: CONFIG.readingDateField + " ASC",
+          f: "json"
+        },
+        responseType: "json"
+      });
+    }).then(function (response) {
+      if (!response) { return null; }
+      var groups = response.data && response.data.relatedRecordGroups;
+      var readings = [];
+      if (groups && groups.length > 0 && groups[0].relatedRecords) {
+        readings = groups[0].relatedRecords.map(function (rec) {
+          var values = {};
+          seriesFields.forEach(function (f) {
+            values[f] = rec.attributes[f];
+          });
+          var a = rec.attributes;
+          return {
+            date: new Date(a[CONFIG.readingDateField]),
+            values: values,
+            isBaseline: a.IsBaseline === 1,
+            pos: { Northing: a.Northing, Easting: a.Easting, Elevation: a.Elevation }
+          };
+        });
+      }
+      readings = readings.filter(function (r) { return !isNaN(r.date.getTime()); });
+      readings.sort(function (a, b) { return a.date - b.date; });
+      stationReadings = readings;
+      return fetchAllDistinctDates();
+    }).then(function (allDates) {
+      if (stationReadings === null) { return; }
+      // Fallback: if the global date fetch failed/returned nothing, use
+      // just this station's own dates (equivalent to the old behavior).
+      if (!allDates || allDates.length === 0) {
+        allDates = stationReadings.map(function (r) { return r.date; });
+      }
+      setStatus("");
+      drawChart(stationReadings, series, station, allDates);
+    }).catch(function (err) {
+      setStatus("Error loading data: " + (err && err.message ? err.message : err), true);
+    });
+  }
+
+  // ---- 3. Draw the chart as real, interactive SVG -- one line per series ----
+  //
+  // X axis: ordinal. Every distinct reading date in the whole table (which
+  // now includes each point's BASELINE date) gets one equal-width slot, so
+  // the axis simply grows as the project accumulates readings (built for
+  // ~4 years of weekly+ data). Hover uses the nearest reading to the cursor
+  // (not one tiny hit-target per dot), so it stays usable when slots are
+  // only a few pixels wide.
+  function drawChart(readings, seriesList, station, allDates) {
+    var W = containerEl.clientWidth || 1400;
+    var H = 298;
+    var padL = 55, padR = 20, padT = 50, padB = 67;
+    var n = readings.length;
+
+    // Dynamic y range: default +/-0.05, bumped by 0.05 until all deltas fit.
+    var maxAbs = 0;
+    readings.forEach(function (r) {
+      seriesList.forEach(function (sr) {
+        var v = r.values[sr.field];
+        if (v !== null && v !== undefined && !isNaN(v)) { maxAbs = Math.max(maxAbs, Math.abs(v)); }
+      });
+    });
+    var rangeSteps = Math.max(1, Math.ceil(maxAbs / CONFIG.yRangeStep - 1e-9));
+    var yMax = Math.round(rangeSteps * CONFIG.yRangeStep * 100) / 100;
+    var yMin = -yMax;
+
+    var totalSlots = Math.max(1, allDates.length);
+    var plotW = W - padL - padR;
+    var plotH = H - padT - padB;
+    var axisY = H - padB;
+    var slotW = plotW / totalSlots;
+
+    function dateKey(d) {
+      return d.getUTCFullYear() * 10000 + (d.getUTCMonth() + 1) * 100 + d.getUTCDate();
+    }
+    var slotByKey = {};
+    allDates.forEach(function (d, i) { slotByKey[dateKey(d)] = i; });
+
+    function xForSlot(i) { return padL + slotW * (i + 0.5); }
+    function yForValue(v) { return padT + plotH * (yMax - v) / (yMax - yMin); }
+    function clamp(v) {
+      if (v === null || v === undefined) { return 0; }
+      return Math.max(yMin, Math.min(yMax, v));
+    }
+    function isNum(v) { return v !== null && v !== undefined && !isNaN(v); }
+    function fmt2(v) { return (Math.round(v * 100) / 100).toFixed(2); }
+    function fmtDate(d) {
+      return (d.getUTCMonth() + 1) + "/" + d.getUTCDate() + "/" + String(d.getUTCFullYear()).slice(-2);
+    }
+
+    // Each reading's x (slot among all dates). Unknown date -> not plotted.
+    var plotX = readings.map(function (r) {
+      var slot = slotByKey[dateKey(r.date)];
+      return slot === undefined ? null : xForSlot(slot);
+    });
+
+    var baselineReading = null;
+    for (var bi = 0; bi < n; bi++) {
+      if (readings[bi].isBaseline) { baselineReading = readings[bi]; break; }
+    }
+
+    var svgNS = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("width", W);
+    svg.setAttribute("height", H);
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.setAttribute("font-family", FONT);
+
+    function addEl(tag, attrs, text) {
+      var el = document.createElementNS(svgNS, tag);
+      for (var k in attrs) { el.setAttribute(k, attrs[k]); }
+      if (text !== undefined) { el.textContent = text; }
+      svg.appendChild(el);
+      return el;
+    }
+
+    addEl("rect", { x: 0, y: 0, width: W, height: H, fill: "#ffffff" });
+
+    // Title -- top left
+    addEl("text", { x: padL, y: 21, "font-size": 17, "font-weight": "bold", fill: C_TITLE }, station);
+
+    // Legend order: Northing, Easting, Elevation (only those this station has)
+    var LEGEND_ORDER = ["DeltaNorthing", "DeltaEasting", "DeltaElevation"];
+    var legendItems = [];
+    LEGEND_ORDER.forEach(function (f) {
+      for (var li3 = 0; li3 < seriesList.length; li3++) {
+        if (seriesList[li3].field === f) { legendItems.push(seriesList[li3]); break; }
+      }
+    });
+
+    if (legendItems.length > 0) {
+      var legendItemGap = 16, lxProbe = 0;
+      var measureCtx = document.createElement("canvas").getContext("2d");
+      measureCtx.font = "14px " + FONT;
+      function labelWidth(t) { return measureCtx.measureText(t).width; }
+      for (var pi = 0; pi < legendItems.length; pi++) {
+        lxProbe += labelWidth(legendItems[pi].label);
+        if (pi < legendItems.length - 1) { lxProbe += legendItemGap; }
+      }
+      var lx = (W - padR) - lxProbe;
+      legendItems.forEach(function (s) {
+        addEl("text", { x: lx, y: 21, "font-size": 14, "font-weight": "bold", fill: s.color }, s.label);
+        lx += labelWidth(s.label) + legendItemGap;
+      });
+    }
+
+    // Baseline summary line under the title, e.g.
+    //   Baseline = 38.25 ft  (set 5/7/26)
+    //   Baseline (N, E, Elev) = (5025.94, 5055.26, 99.84) ft  (set 6/1/26)
+    var POS_FIELDS = [
+      { key: "Northing", short: "N" },
+      { key: "Easting", short: "E" },
+      { key: "Elevation", short: "Elev" }
+    ];
+    if (baselineReading) {
+      var present = POS_FIELDS.filter(function (pf) { return isNum(baselineReading.pos[pf.key]); });
+      if (present.length === 1) {
+        addEl("text", { x: padL, y: 39, "font-size": 13, fill: C_TEXT },
+          "Baseline = " + fmt2(baselineReading.pos[present[0].key]) + " ft  (set " + fmtDate(baselineReading.date) + ")");
+      } else if (present.length > 1) {
+        addEl("text", { x: padL, y: 39, "font-size": 13, fill: C_TEXT },
+          "Baseline (" + present.map(function (pf) { return pf.short; }).join(", ") + ") = (" +
+          present.map(function (pf) { return fmt2(baselineReading.pos[pf.key]); }).join(", ") +
+          ") ft  (set " + fmtDate(baselineReading.date) + ")");
+      }
+    }
+
+    // Gridlines: every 0.01 on the default +/-0.05 range (labels at the ends
+    // and zero); every 0.05 once the range has grown, labeled as often as
+    // the vertical space allows.
+    var gridStep = yMax <= CONFIG.yRangeStep + 1e-9 ? 0.01 : CONFIG.yRangeStep;
+    var gridCount = Math.round(yMax / gridStep);
+    var labelEvery = 1;
+    if (gridStep !== 0.01) {
+      while ((2 * gridCount / labelEvery) * 16 > plotH) { labelEvery++; }
+    }
+    for (var gi = -gridCount; gi <= gridCount; gi++) {
+      var gv = gi * gridStep;
+      var gy = yForValue(gv);
+      if (gi === 0) {
+        addEl("line", { x1: padL, y1: gy, x2: W - padR, y2: gy, stroke: C_TEXT, "stroke-width": 1 });
+        addEl("text", { x: 4, y: gy + 4, "font-size": 13, fill: C_TEXT }, "0.00");
+      } else {
+        addEl("line", { x1: padL, y1: gy, x2: W - padR, y2: gy, stroke: C_GRID, "stroke-width": 1, "stroke-dasharray": "3,3" });
+        var showLabel = gridStep === 0.01
+          ? (Math.abs(gi) === gridCount)
+          : (gi % labelEvery === 0 || Math.abs(gi) === gridCount);
+        if (showLabel) { addEl("text", { x: 4, y: gy + 4, "font-size": 13, fill: C_TEXT }, fmt2(gv)); }
+      }
+    }
+
+    // Axes
+    addEl("line", { x1: padL, y1: padT, x2: padL, y2: axisY, stroke: C_TEXT });
+    addEl("line", { x1: padL, y1: axisY, x2: W - padR, y2: axisY, stroke: C_TEXT });
+
+    var tickBottom = axisY + 10;
+
+    // X-axis labels: every possible reading date, thinned only when the
+    // axis gets dense (labels are 45-degree rotated, ~22 px apart minimum).
+    var maxLabels = Math.max(1, Math.floor(plotW / 22));
+    var labelInterval = Math.max(1, Math.ceil(totalSlots / maxLabels));
+    var lastShown = -1000;
+    var labeled = {};
+    for (var k = 0; k < totalSlots; k++) {
+      if (k % labelInterval === 0) { labeled[k] = true; lastShown = k; }
+    }
+    if (!labeled[totalSlots - 1] && (totalSlots - 1 - lastShown) >= labelInterval * 0.6) {
+      labeled[totalSlots - 1] = true;
+    }
+    for (var kk = 0; kk < totalSlots; kk++) {
+      var tx = xForSlot(kk);
+      if (labeled[kk]) {
+        addEl("line", { x1: tx, y1: axisY, x2: tx, y2: tickBottom, stroke: C_TEXT });
+        addEl("text", {
+          x: tx, y: tickBottom, dx: -2, dy: 5, "font-size": 13, fill: C_TEXT,
+          "text-anchor": "end",
+          transform: "rotate(-45 " + tx + " " + tickBottom + ")"
+        }, fmtDate(allDates[kk]));
+      } else if (slotW >= 4) {
+        addEl("line", { x1: tx, y1: axisY, x2: tx, y2: axisY + 3, stroke: C_TEXT, "stroke-opacity": 0.5 });
+      }
+    }
+
+    // Lines + dots. Dot size shrinks as the axis gets denser. The baseline
+    // reading is drawn as a hollow ring so it stands out as the starting
+    // point of each line.
+    var dotR = Math.max(1.5, Math.min(3.5, slotW * 0.4));
+    seriesList.forEach(function (s) {
+      var pts = "";
+      for (var i = 0; i < n; i++) {
+        if (plotX[i] === null) { continue; }
+        var v = readings[i].values[s.field];
+        if (!isNum(v)) { continue; }
+        pts += plotX[i] + "," + yForValue(clamp(v)) + " ";
+      }
+      addEl("polyline", { points: pts, fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round" });
+
+      for (var j = 0; j < n; j++) {
+        if (plotX[j] === null) { continue; }
+        var raw = readings[j].values[s.field];
+        if (!isNum(raw)) { continue; }
+        var cy = yForValue(clamp(raw));
+        if (readings[j].isBaseline) {
+          addEl("circle", { cx: plotX[j], cy: cy, r: dotR + 1.5, fill: "#fff", stroke: s.color, "stroke-width": 2 });
+        } else {
+          var outlier = raw < yMin || raw > yMax;
+          addEl("circle", { cx: plotX[j], cy: cy, r: dotR, fill: outlier ? "#B74624" : s.color });
+        }
+      }
+    });
+
+    // ---- Hover: nearest reading to the cursor ----
+    var guide = addEl("line", { x1: 0, y1: padT, x2: 0, y2: axisY, stroke: C_TEXT, "stroke-opacity": 0.6, "stroke-width": 1,
+                                "stroke-dasharray": "4,3", display: "none" });
+    var hiDots = legendItems.map(function (s) {
+      return addEl("circle", { cx: 0, cy: 0, r: dotR + 2.5, fill: "none", stroke: s.color, "stroke-width": 2, display: "none" });
+    });
+
+    function tooltipFor(r) {
+      var lines = [fmtDate(r.date) + (r.isBaseline ? "  –  Baseline" : "")];
+      legendItems.forEach(function (s) {
+        var v = r.values[s.field];
+        lines.push("\u0394 " + s.label + ": " + (isNum(v) ? fmt2(v) + " ft" : "n/a"));
+      });
+      var posLines = [];
+      POS_FIELDS.forEach(function (pf) {
+        if (isNum(r.pos[pf.key])) { posLines.push(pf.key + " = " + fmt2(r.pos[pf.key])); }
+      });
+      if (posLines.length) { lines.push(""); lines = lines.concat(posLines); }
+      return lines.join("\n");
+    }
+
+    function hideHover() {
+      tooltipEl.style.display = "none";
+      guide.setAttribute("display", "none");
+      hiDots.forEach(function (d) { d.setAttribute("display", "none"); });
+    }
+
+    var overlay = addEl("rect", { x: padL, y: padT - 6, width: plotW, height: plotH + 12, fill: "transparent" });
+    overlay.style.cursor = "crosshair";
+    overlay.addEventListener("mousemove", function (evt) {
+      var box = svg.getBoundingClientRect();
+      var mx = evt.clientX - box.left;
+      var best = -1, bestDist = Infinity;
+      for (var i = 0; i < n; i++) {
+        if (plotX[i] === null) { continue; }
+        var dist = Math.abs(plotX[i] - mx);
+        if (dist < bestDist) { bestDist = dist; best = i; }
+      }
+      if (best < 0 || bestDist > Math.max(14, slotW)) { hideHover(); return; }
+
+      var r = readings[best];
+      guide.setAttribute("x1", plotX[best]);
+      guide.setAttribute("x2", plotX[best]);
+      guide.setAttribute("display", "");
+      legendItems.forEach(function (s, idx) {
+        var v = r.values[s.field];
+        if (isNum(v)) {
+          hiDots[idx].setAttribute("cx", plotX[best]);
+          hiDots[idx].setAttribute("cy", yForValue(clamp(v)));
+          hiDots[idx].setAttribute("display", "");
+        } else {
+          hiDots[idx].setAttribute("display", "none");
+        }
+      });
+
+      tooltipEl.textContent = tooltipFor(r);
+      tooltipEl.style.display = "block";
+      positionTooltip(evt);
+    });
+    overlay.addEventListener("mouseleave", hideHover);
+
+    function positionTooltip(evt) {
+      var tw = tooltipEl.offsetWidth;
+      var margin = 12;
+      var overflowsRight = evt.clientX + margin + tw > window.innerWidth;
+      tooltipEl.style.left = (overflowsRight ? evt.clientX - margin - tw : evt.clientX + margin) + "px";
+      tooltipEl.style.top = (evt.clientY - 24) + "px";
+    }
+
+    containerEl.innerHTML = "";
+    containerEl.appendChild(svg);
+  }
+
+});
+</script>
+</body>
+</html><!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Deformation Chart</title>
+
+<!--
+  =========================================================================
+  DEFMON PER-POINT CHART -- for use inside an Experience Builder Embed
+  widget, with the URL driven by the widget's "Connect to data" dynamic
+  URL feature (Station attribute -> ?station={Station}).
+
+  ONE MERGED FEATURE CLASS
+  --------------------------
+  "Vertical Deformation Monitoring Points" and "Vertical & Horizontal
+  Deformation Monitoring Points" have been merged into a single feature
+  class / single hosted web layer, with a single related readings table.
+  This page still auto-detects which SERIES to plot based on the
+  station's prefix (see CONFIG.seriesRules below): vertical-only stations
+  get just Delta Elevation; horiz+vert stations get Delta Elevation,
+  Delta Northing, and Delta Easting as separate lines in the same chart.
+
+  X-AXIS SPACING IS ORDINAL, NOT TIME-PROPORTIONAL
+  ---------------------------------------------------
+  Reading dates are evenly spaced based on their rank among EVERY distinct
+  ReadingDate that exists anywhere in the readings table (queried fresh
+  each load from CONFIG.readingsTableUrl) -- not proportional to actual
+  elapsed calendar time, and not just the dates this one station happens
+  to have. If there are 6 possible reading rounds total, the 1st is
+  plotted at 1/6 across the axis, the 2nd at 2/6, etc., regardless of how
+  many calendar days apart they actually were. A station missing a given
+  round's reading simply has no point/line segment at that slot -- no
+  interpolation, no rescaling of the other points. This keeps the same
+  x-position meaning the same real-world reading round across every
+  station's chart.
+
+  HOW THIS AUTHENTICATES
+  -----------------------
+  This page signs the VIEWER in with their own ArcGIS account (OAuth 2.0,
+  handled by the ArcGIS Maps SDK's IdentityManager) and uses their token
+  to query the feature service directly. Access is controlled by however
+  you've shared the layer/table in ArcGIS -- e.g. share them with a
+  specific group containing only the people who should see this data.
+  No token or secret is ever hardcoded in this file.
+
+  Sign-in is persisted to localStorage (see STORAGE_KEY below) so that
+  selecting a different point -- which reloads this page, since the
+  Embed widget's URL changes -- doesn't re-prompt for login every time.
+  You'll still see one sign-in popup every ~2 weeks (the default token
+  expiration) per browser.
+
+  REQUIRED SETUP -- fill in the CONFIG block below before hosting this:
+  -----------------------------------------------------------------------
+  1. Register an OAuth 2.0 application (ArcGIS Online: My Content > New
+     item > Application > "Other application"), set its redirect URI to
+     wherever you host oauth-callback.html (same folder as this file --
+     that separate file is required for the popup sign-in flow this page
+     uses; see the OAuthInfo comment below for why popup, not redirect),
+     and copy its Client ID into CONFIG.clientId below.
+
+  2. Find the merged layer's URL and relationship ID, AND the readings
+     table's own URL: open {serviceUrl}/{layerIndex}?f=pjson in a browser
+     and look at the "relationships" array for the relationshipId and the
+     related table's index (readingsTableUrl = same service, that index).
+
+  3. Update CONFIG.seriesRules if your station naming scheme ever changes
+     or grows new prefixes.
+  =========================================================================
+-->
+
+<script src="https://js.arcgis.com/4.30/"></script>
+<link rel="stylesheet" href="https://js.arcgis.com/4.30/esri/themes/light/main.css" />
+
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: Calibri, Carlito, 'Segoe UI', Arial, sans-serif;
+    background: #ffffff;
+  }
+  #status {
+    padding: 40px 12px;
+    font-size: 17px;
+    color: #3d4251;
+    text-align: center;
+  }
+  #status.error { color: #B74624; }
+  #chart-container {
+    width: 100%;
+    padding-bottom: 18px;
+  }
+  svg { display: block; }
+
+  /* Custom hover tooltip -- real DOM, real interactivity. Multi-line
+     content (one line per series) is supported via pre-line so \n in
+     the tooltip text renders as real line breaks. */
+  #tooltip {
+    position: fixed;
+    pointer-events: none;
+    background: #2F3340;
+    color: #fff;
+    font-family: Calibri, Carlito, 'Segoe UI', Arial, sans-serif;
+    font-size: 14px;
+    padding: 6px 10px;
+    border-radius: 4px;
+    display: none;
+    white-space: pre-line;
+    line-height: 1.5;
+    z-index: 1000;
+  }
+</style>
+</head>
+<body>
+
+<div id="status">Loading&hellip;</div>
+<div id="chart-container"></div>
+<div id="tooltip"></div>
+
+<script>
+require([
+  "esri/identity/IdentityManager",
+  "esri/identity/OAuthInfo",
+  "esri/request"
+], function (esriId, OAuthInfo, esriRequest) {
+
+  // =======================================================================
+  // CONFIG
+  // =======================================================================
+  // Chart palette. Theme colors: #2F3340 (slate), #B74624 (burnt orange),
+  // #F5D83E (yellow). Series lines use cool, slightly muted tones that stay
+  // clearly distinct from all three, readable on white, and easy to tell apart.
+  var C_TEXT = "#3d4251";      // body text, axes, tick marks
+  var C_TITLE = "#000000";     // chart heading
+  var C_GRID = "#d9dbe0";      // light tint of the body color, for gridlines
   var C_NORTH = "#7A6AA8";     // violet
   var C_EAST = "#3E8E7E";      // teal
   var C_ELEV = "#3F7CAC";      // steel blue
