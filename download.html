@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Download Master DefMon Report</title>
+<!--
+  download.html -- signs the viewer in to ArcGIS Online (same OAuth app and
+  same saved sign-in as chart.html), then downloads the Master Report xlsx
+  item using their own token.
+
+  Why this exists: a plain link to .../content/items/<id>/data returns
+  403 for private items because the browser doesn't send a token with a
+  link click. Fetching it with the viewer's token fixes that, and the
+  file is still only available to people who can already see the item
+  (shared to the group).
+
+  HOSTING: put this file in the same folder as chart.html and
+  oauth-callback.html (the OAuth redirect URI is already registered for
+  that folder). In Experience Builder, point a Button's link at:
+      https://<your github pages path>/download.html
+  and set it to open in a new tab.
+-->
+<script src="https://js.arcgis.com/4.30/"></script>
+<link rel="stylesheet" href="https://js.arcgis.com/4.30/esri/themes/light/main.css" />
+<style>
+  html, body { margin: 0; height: 100%; }
+  body {
+    font-family: Calibri, Carlito, 'Segoe UI', Arial, sans-serif;
+    color: #3d4251; background: #fff;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .box { text-align: center; max-width: 440px; padding: 24px; }
+  h1 { font-size: 20px; color: #000; margin: 0 0 12px; }
+  #status { font-size: 15px; margin-bottom: 16px; }
+  #status.err { color: #B74624; }
+  button {
+    font-family: inherit; font-size: 15px; font-weight: bold;
+    background: #2F3340; color: #fff; border: 0; border-radius: 4px;
+    padding: 10px 20px; cursor: pointer; display: none;
+  }
+  button:hover { background: #3d4251; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>Master DefMon Report</h1>
+  <div id="status">Starting&hellip;</div>
+  <button id="go" type="button"></button>
+</div>
+
+<script>
+require([
+  "esri/identity/IdentityManager",
+  "esri/identity/OAuthInfo",
+  "esri/request"
+], function (esriId, OAuthInfo, esriRequest) {
+
+  var CONFIG = {
+    clientId: "jgNbpPNmIzybM5HZ",          // same OAuth app as chart.html
+    portalUrl: "https://www.arcgis.com",
+    // Org URL the item lives in (private items must be requested here).
+    orgUrl: "https://feldmangeo.maps.arcgis.com",
+    itemId: "dfdf2e69bf554da29da32d582e411fc5",
+    fallbackName: "Dana_Farber_Master_DefMon.xlsx"
+  };
+
+  var statusEl = document.getElementById("status");
+  var btn = document.getElementById("go");
+
+  function setStatus(msg, isErr) {
+    statusEl.textContent = msg;
+    statusEl.className = isErr ? "err" : "";
+  }
+  function showButton(label, fn) {
+    btn.textContent = label;
+    btn.style.display = "inline-block";
+    btn.onclick = fn;
+  }
+
+  // Shares the saved sign-in with chart.html (same origin, same key).
+  var STORAGE_KEY = "defmon_chart_identity";
+  try {
+    var saved = localStorage.getItem(STORAGE_KEY);
+    if (saved) { esriId.initialize(JSON.parse(saved)); }
+  } catch (e) { /* fall through to normal sign-in */ }
+
+  function persistIdentity() {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(esriId.toJSON())); }
+    catch (e) { /* not fatal */ }
+  }
+
+  esriId.registerOAuthInfos([new OAuthInfo({
+    appId: CONFIG.clientId,
+    portalUrl: CONFIG.portalUrl,
+    popup: true,
+    flowType: "auto"
+  })]);
+
+  function signIn() {
+    return esriId.checkSignInStatus(CONFIG.portalUrl + "/sharing")
+      .catch(function () {
+        setStatus("Sign in with your ArcGIS account to download the report.");
+        return esriId.getCredential(CONFIG.portalUrl + "/sharing");
+      })
+      .then(function (cred) { persistIdentity(); return cred; });
+  }
+
+  function run() {
+    btn.style.display = "none";
+    setStatus("Signing in…");
+    signIn()
+      .then(function () {
+        setStatus("Getting the report…");
+        var base = CONFIG.orgUrl + "/sharing/rest/content/items/" + CONFIG.itemId;
+        // Item info first, for the stored file name.
+        return esriRequest(base, { query: { f: "json" }, responseType: "json" })
+          .then(function (r) {
+            var item = r.data || {};
+            var name = item.name || CONFIG.fallbackName;
+            if (!/\.xlsx$/i.test(name)) { name += ".xlsx"; }
+            return esriRequest(base + "/data", { responseType: "blob" })
+              .then(function (d) { return { blob: d.data, name: name }; });
+          });
+      })
+      .then(function (res) {
+        var url = URL.createObjectURL(res.blob);
+        var a = document.createElement("a");
+        a.href = url;
+        a.download = res.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setStatus("Downloaded " + res.name + ".");
+        showButton("Download again", run);
+        setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+      })
+      .catch(function (err) {
+        var msg = (err && err.message) ? err.message : String(err);
+        var code = err && err.details && err.details.httpStatus;
+        if (code === 403 || /403|permission/i.test(msg)) {
+          msg = "You don't have permission to this report. Ask the admin to share " +
+                "it with your group. (" + msg + ")";
+        }
+        setStatus("Couldn't download: " + msg, true);
+        showButton("Try again", run);
+      });
+  }
+
+  run();
+});
+</script>
+</body>
+</html>
