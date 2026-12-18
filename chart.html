@@ -157,7 +157,6 @@ require([
                       "#00838F", "#283593", "#7A7A00", "#6D4C41"];
   var MAX_POINTS = 60;          // most points charted at once
   var MAX_CHIPS = 12;           // above this, chips collapse to a count
-  var MAX_TOOLTIP_ROWS = 12;    // hover lists the largest deltas first
 
   var DASH = { DeltaElevation: null, DeltaNorthing: "7,4", DeltaEasting: "2,3" };
 
@@ -883,91 +882,77 @@ require([
       }
     });
 
-    // ---- Hover: nearest reading round to the cursor ----
-    var occupied = [];
-    for (var o = 0; o < totalSlots; o++) {
-      if (stations.some(function (st) { return st.bySlot[o]; })) { occupied.push(o); }
-    }
+    // ---- Hover: only the dot nearest the cursor, plus any other dots
+    // with the same value on the same date (stacked in one tooltip) ----
+    var HOVER_RADIUS = 22;   // px; farther than this from any dot = no tooltip
 
-    var guide = addEl("line", { x1: 0, y1: padT, x2: 0, y2: axisY, stroke: C_TEXT, "stroke-opacity": 0.6,
-                                "stroke-width": 1, "stroke-dasharray": "4,3", display: "none" });
+    // Every plotted dot, with its pixel position.
+    var dots = [];
+    lines.forEach(function (ln, idx) {
+      for (var s = 0; s < totalSlots; s++) {
+        var r = ln.st.bySlot[s];
+        if (!r || !isNum(r.values[ln.field])) { continue; }
+        dots.push({ line: ln, idx: idx, slot: s, r: r, v: r.values[ln.field],
+                    x: xForSlot(s), y: yForValue(clamp(r.values[ln.field])) });
+      }
+    });
+
     var hiDots = lines.map(function (ln) {
       return addEl("circle", { cx: 0, cy: 0, r: dotR + 2.5, fill: "none", stroke: ln.color, "stroke-width": 2, display: "none" });
     });
 
-    function tooltipFor(slot) {
-      var out = [fmtDate(allDates[slot])];
-      if (!multi) {
-        var r = stations[0].bySlot[slot];
-        if (r.isBaseline) { out[0] += "  \u2013  Baseline"; }
-        legendItems.forEach(function (ln) {
-          var v = r.values[ln.field];
-          out.push("\u0394 " + ln.label + ": " + (isNum(v) ? fmt2(v) + " ft" : "n/a"));
-        });
+    function tooltipFor(group) {
+      var first = group[0];
+      var out = [fmtDate(allDates[first.slot]) + (first.r.isBaseline ? "  \u2013  Baseline" : "")];
+      group.forEach(function (d) {
+        var name = multi ? d.line.st.station + "  " : "";
+        out.push(name + "\u0394 " + d.line.label + ": " + fmt2(d.v) + " ft");
+      });
+      // Position of the point at that reading (one point only, so it's unambiguous).
+      var sameStation = group.every(function (d) { return d.line.st === first.line.st; });
+      if (sameStation) {
         var posLines = [];
         POS_FIELDS.forEach(function (pf) {
-          if (isNum(r.pos[pf.key])) { posLines.push(pf.key + " = " + fmt2(r.pos[pf.key])); }
+          if (isNum(first.r.pos[pf.key])) { posLines.push(pf.key + " = " + fmt2(first.r.pos[pf.key])); }
         });
         if (posLines.length) { out.push(""); out = out.concat(posLines); }
-        return out.join("\n");
       }
-      // Several points: largest delta first, capped so the box stays readable.
-      var rows = stations.map(function (st) {
-        var rr = st.bySlot[slot];
-        if (!rr) { return { text: st.station + ":  no reading", size: -1 }; }
-        var size = 0;
-        var parts = ["DeltaNorthing", "DeltaEasting", "DeltaElevation"].map(function (f) {
-          var sr = st.series.filter(function (x) { return x.field === f; })[0];
-          if (!sr) { return null; }
-          var v = rr.values[f];
-          if (isNum(v)) { size = Math.max(size, Math.abs(v)); }
-          return "\u0394" + sr.short + " " + (isNum(v) ? fmt2(v) : "n/a");
-        }).filter(function (p) { return p; });
-        return { text: st.station + ":  " + parts.join("   ") + (rr.isBaseline ? "  (baseline)" : ""), size: size };
-      });
-      if (stations.length > MAX_TOOLTIP_ROWS) {
-        rows.sort(function (a, b) { return b.size - a.size; });
-      }
-      var extra = rows.length - MAX_TOOLTIP_ROWS;
-      rows.slice(0, MAX_TOOLTIP_ROWS).forEach(function (r) { out.push(r.text); });
-      if (extra > 0) { out.push("+ " + extra + " more (largest deltas shown)"); }
-      return out.join("\n") + "\n(ft)";
+      return out.join("\n");
     }
 
     function hideHover() {
       tooltipEl.style.display = "none";
-      guide.setAttribute("display", "none");
       hiDots.forEach(function (d) { d.setAttribute("display", "none"); });
     }
 
-    var overlay = addEl("rect", { x: padL, y: padT - 6, width: plotW, height: plotH + 12, fill: "transparent" });
+    var overlay = addEl("rect", { x: padL, y: padT - 12, width: plotW, height: plotH + 24, fill: "transparent" });
     overlay.style.cursor = "crosshair";
     overlay.addEventListener("mousemove", function (evt) {
       var box = svg.getBoundingClientRect();
-      var mx = evt.clientX - box.left;
-      var best = -1, bestDist = Infinity;
-      occupied.forEach(function (s) {
-        var dist = Math.abs(xForSlot(s) - mx);
-        if (dist < bestDist) { bestDist = dist; best = s; }
+      var mx = evt.clientX - box.left, my = evt.clientY - box.top;
+      var best = null, bestDist = Infinity;
+      dots.forEach(function (d) {
+        var dist = Math.sqrt((d.x - mx) * (d.x - mx) + (d.y - my) * (d.y - my));
+        if (dist < bestDist) { bestDist = dist; best = d; }
       });
-      if (best < 0 || bestDist > Math.max(14, slotW)) { hideHover(); return; }
+      if (!best || bestDist > HOVER_RADIUS) { hideHover(); return; }
 
-      var x = xForSlot(best);
-      guide.setAttribute("x1", x);
-      guide.setAttribute("x2", x);
-      guide.setAttribute("display", "");
-      lines.forEach(function (ln, idx) {
-        var r = ln.st.bySlot[best];
-        if (r && isNum(r.values[ln.field])) {
-          hiDots[idx].setAttribute("cx", x);
-          hiDots[idx].setAttribute("cy", yForValue(clamp(r.values[ln.field])));
-          hiDots[idx].setAttribute("display", "");
+      // Stack every dot on the same date with the same (2-decimal) value.
+      var key = fmt2(best.v);
+      var group = dots.filter(function (d) { return d.slot === best.slot && fmt2(d.v) === key; });
+      var shownIdx = {};
+      group.forEach(function (d) { shownIdx[d.idx] = true; });
+      hiDots.forEach(function (c, idx) {
+        if (shownIdx[idx]) {
+          c.setAttribute("cx", best.x);
+          c.setAttribute("cy", best.y);
+          c.setAttribute("display", "");
         } else {
-          hiDots[idx].setAttribute("display", "none");
+          c.setAttribute("display", "none");
         }
       });
 
-      tooltipEl.textContent = tooltipFor(best);
+      tooltipEl.textContent = tooltipFor(group);
       tooltipEl.style.display = "block";
       positionTooltip(evt);
     });
