@@ -2,43 +2,36 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Deformation Chart</title>
 
 <!--
   =========================================================================
-  DEFMON CHART -- for use inside an Experience Builder Embed widget, with
-  the URL driven by the widget's "Connect to data" dynamic URL feature
-  (Station attribute -> ?station={Station}).
+  DEFMON CHART -- for an Experience Builder Embed widget whose URL is
+  driven by the map through "Connect to data":
+      chart.html?station={Station}
 
-  ONE POINT OR SEVERAL POINTS IN THE SAME PLOT
-  ---------------------------------------------
-  The point selected on the map is always plotted. More points can be
-  added to the same plot three ways:
-    1. "Keep" on the selected point's chip pins it. Pinned points stay in
-       the chart when you select a different point on the map, so clicking
-       points one after another on the map builds up a comparison.
-    2. The "+ Add point" dropdown adds any station without using the map.
-    3. The URL can list several stations: ?station=SMP-1,SMP-2,TMP-3
-  Pinned points are remembered in this browser (localStorage) until they
-  are removed with their x or with "Clear".
+  SEVERAL POINTS IN ONE PLOT
+  ---------------------------
+  ?station= takes one station or a list: ?station=SMP-1,SMP-2,TMP-3
+  (commas or semicolons). ?oids=12,15,31 (object IDs of the points
+  layer) also works. Every listed point is drawn in the same chart.
+  In the chart itself:
+    - "Keep" pins the map's selected point, so the next point you pick
+      on the map is added to it instead of replacing it.
+    - Group buttons (SMP, TMP, SWMP, ...) add or remove every point of
+      that type; "+ Add point" adds any single point; x removes one;
+      "Clear" removes all. Kept points are remembered in this browser.
 
-  With one point, line colors mean direction (Northing / Easting /
-  Elevation), as before. With several points, each POINT gets its own
-  color and the direction is shown by line style: solid = Elevation,
-  dashed = Northing, dotted = Easting.
+  One point  : line colors mean direction (Northing / Easting / Elevation).
+  Several    : each point has its own color; line style shows direction
+               (solid = Elevation, dashed = Northing, dotted = Easting).
 
-  X-AXIS SPACING IS ORDINAL, NOT TIME-PROPORTIONAL
-  ---------------------------------------------------
-  Every distinct ReadingDate in the readings table gets one equal-width
-  slot, so the same x-position means the same reading round on every
-  chart. A station with no reading in a round has no point there.
+  X axis is ordinal: every distinct ReadingDate in the readings table gets
+  one equal-width slot.
 
-  HOW THIS AUTHENTICATES
-  -----------------------
-  The VIEWER signs in with their own ArcGIS account (OAuth 2.0 popup via
-  the ArcGIS Maps SDK IdentityManager); access follows the layer/table's
-  ArcGIS sharing. No token or secret is stored in this file. Sign-in is
-  persisted to localStorage so reloading for a new point doesn't re-prompt.
+  Sign-in: OAuth 2.0 popup via the ArcGIS Maps SDK IdentityManager; access
+  follows the layer/table sharing. Persisted to localStorage.
   =========================================================================
 -->
 
@@ -59,22 +52,22 @@
     text-align: center;
   }
   #status.error { color: #B74624; }
-  #chart-container {
-    width: 100%;
-    padding-bottom: 18px;
-  }
+  #main { display: flex; width: 100%; }
+  #chartcol { flex: 1 1 auto; min-width: 0; }
+  #chart-container { width: 100%; padding-bottom: 18px; }
   svg { display: block; }
 
-  /* Point picker row above the chart */
-  #toolbar {
+  /* Toolbar rows above the map/chart */
+  .bar {
     display: none;
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
-    padding: 6px 20px 0 55px;
+    padding: 6px 20px 0 12px;
     font-size: 13px;
     color: #3d4251;
   }
+  .bar .lbl { font-weight: bold; margin-right: 2px; }
   .chip {
     display: inline-flex;
     align-items: center;
@@ -95,24 +88,21 @@
     font-weight: normal;
     padding: 0 4px;
   }
-  .chip button.keep {
-    font-size: 12px;
-    text-decoration: underline;
-  }
-  .chip .tag {
-    font-weight: normal;
-    font-size: 11px;
-    opacity: 0.8;
-  }
-  #toolbar select, #toolbar .clear {
+  .chip button.keep { font-size: 12px; text-decoration: underline; }
+  .chip .tag { font-weight: normal; font-size: 11px; opacity: 0.8; }
+  .bar select, .bar .btn {
     font: inherit;
     color: #3d4251;
     border: 1px solid #c4c7cf;
     border-radius: 12px;
-    padding: 1px 8px;
+    padding: 1px 9px;
     background: #fff;
     cursor: pointer;
+    line-height: 18px;
   }
+  .bar .btn.group.on { background: #3d4251; color: #fff; border-color: #3d4251; }
+  .bar .btn.group.part { border-color: #3d4251; border-width: 1.5px; }
+  .bar .hint { font-size: 12px; opacity: 0.75; }
   #note { color: #B74624; font-size: 12px; }
 
   #tooltip {
@@ -133,9 +123,14 @@
 </head>
 <body>
 
-<div id="status">Loading&hellip;</div>
-<div id="toolbar"></div>
-<div id="chart-container"></div>
+<div id="groupbar" class="bar"></div>
+<div id="toolbar" class="bar"></div>
+<div id="main">
+  <div id="chartcol">
+    <div id="status">Loading&hellip;</div>
+    <div id="chart-container"></div>
+  </div>
+</div>
 <div id="tooltip"></div>
 
 <script>
@@ -149,21 +144,21 @@ require([
   // CONFIG
   // =======================================================================
   // Theme colors: #2F3340 (slate), #B74624 (burnt orange), #F5D83E (yellow).
-  var C_TEXT = "#3d4251";      // body text, axes, tick marks
-  var C_TITLE = "#000000";     // chart heading
-  var C_GRID = "#d9dbe0";      // gridlines
-  var C_NORTH = "#8E3FB5";     // purple  (one-point view)
-  var C_EAST = "#2E9E4F";      // green   (one-point view)
-  var C_ELEV = "#1F6FD1";      // blue    (one-point view)
+  var C_TEXT = "#3d4251";
+  var C_TITLE = "#000000";
+  var C_GRID = "#d9dbe0";
+  var C_NORTH = "#8E3FB5";
+  var C_EAST = "#2E9E4F";
+  var C_ELEV = "#1F6FD1";
   var FONT = "Calibri, Carlito, 'Segoe UI', Arial, sans-serif";
 
-  // Point colors for the several-point view, in the order points are added.
-  // All stay clear of the slate / orange / yellow theme colors.
+  // Point colors for the several-point view (cycles past 8 points).
   var POINT_COLORS = ["#1F6FD1", "#8E3FB5", "#2E9E4F", "#C2185B",
                       "#00838F", "#283593", "#7A7A00", "#6D4C41"];
-  var MAX_POINTS = POINT_COLORS.length;
+  var MAX_POINTS = 60;          // most points charted at once
+  var MAX_CHIPS = 12;           // above this, chips collapse to a count
+  var MAX_TOOLTIP_ROWS = 12;    // hover lists the largest deltas first
 
-  // Line style per direction in the several-point view.
   var DASH = { DeltaElevation: null, DeltaNorthing: "7,4", DeltaEasting: "2,3" };
 
   var CONFIG = {
@@ -171,14 +166,12 @@ require([
     portalUrl: "https://www.arcgis.com",
     stationField: "Station",
     readingDateField: "ReadingDate",
-    // Default range +/- yRangeStep ft; grows in yRangeStep increments to fit.
     yRangeStep: 0.05,
 
     pointsLayerUrl: "https://services3.arcgis.com/W9pAkEJR9WoiNAM1/arcgis/rest/services/DMP_2600389/FeatureServer/0",
     relationshipId: 0,
     readingsTableUrl: "https://services3.arcgis.com/W9pAkEJR9WoiNAM1/arcgis/rest/services/DMP_2600389/FeatureServer/1",
 
-    // Which deltas to plot, by station prefix. First match wins.
     seriesRules: [
       {
         prefixes: ["TMP-", "SWMP-", "PMP-"],
@@ -200,8 +193,11 @@ require([
 
   var statusEl = document.getElementById("status");
   var toolbarEl = document.getElementById("toolbar");
+  var groupbarEl = document.getElementById("groupbar");
   var containerEl = document.getElementById("chart-container");
   var tooltipEl = document.getElementById("tooltip");
+
+  var params = new URLSearchParams(window.location.search);
 
   function setStatus(msg, isError) {
     statusEl.textContent = msg;
@@ -217,15 +213,31 @@ require([
     });
     return out;
   }
+  function isIn(list, s) {
+    return list.some(function (x) { return x.toUpperCase() === s.toUpperCase(); });
+  }
+  function without(list, s) {
+    return list.filter(function (x) { return x.toUpperCase() !== s.toUpperCase(); });
+  }
+  function groupOf(station) {
+    var i = station.indexOf("-");
+    return (i > 0 ? station.slice(0, i) : station).toUpperCase();
+  }
+  function naturalCompare(a, b) {
+    return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+  }
+  function colorAt(i) { return POINT_COLORS[i % POINT_COLORS.length]; }
 
-  // ?station=SMP-1 or ?station=SMP-1,SMP-2 (commas or semicolons)
   function getUrlStations() {
-    var raw = new URLSearchParams(window.location.search).get("station") || "";
+    var raw = params.get("station") || "";
     return uniq(raw.split(/[,;]/).map(function (s) { return s.trim(); })
                    .filter(function (s) { return s && s.indexOf("{") < 0; }));
   }
 
-  // ---- Pinned points (kept across map selections) ----
+  // ---- Selection state ----
+  // "pinned" is the chart's own selection, remembered in this browser.
+  // In Experience Builder mode (no ?map=1) the map-selected point from
+  // the URL is shown on top of it until it is kept.
   var PIN_KEY = "defmon_chart_pinned";
   function loadPinned() {
     try {
@@ -233,19 +245,23 @@ require([
       return Array.isArray(v) ? v.filter(function (s) { return typeof s === "string"; }) : [];
     } catch (e) { return []; }
   }
-  function savePinned(list) {
-    try { localStorage.setItem(PIN_KEY, JSON.stringify(list)); } catch (e) {}
-  }
-  function isIn(list, s) {
-    return list.some(function (x) { return x.toUpperCase() === s.toUpperCase(); });
+  function savePinned() {
+    try { localStorage.setItem(PIN_KEY, JSON.stringify(pinned)); } catch (e) {}
   }
 
   var urlStations = getUrlStations();
   var pinned = loadPinned();
-  var allStations = [];      // for the "+ Add point" dropdown
+  var allStations = [];
 
   function currentStations() {
     return uniq(urlStations.concat(pinned)).slice(0, MAX_POINTS);
+  }
+
+  // Every change of selection that starts in the chart goes through here.
+  function setSelection(list) {
+    pinned = uniq(list).slice(0, MAX_POINTS);
+    savePinned();
+    refresh();
   }
 
   function resolveSeries(station) {
@@ -257,11 +273,6 @@ require([
       }
     }
     return null;
-  }
-
-  // Natural sort so SMP-2 comes before SMP-10.
-  function naturalCompare(a, b) {
-    return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
   }
 
   // ---- 1. Sign in ----
@@ -298,7 +309,7 @@ require([
 
   function onSignedIn() {
     fetchStationList();
-    refresh();
+    resolveOidParam().then(refresh);
   }
 
   function fetchStationList() {
@@ -317,20 +328,40 @@ require([
                          .filter(function (s) { return typeof s === "string" && resolveSeries(s); })
                          .sort(naturalCompare);
       renderToolbar(lastLoaded);
-    }).catch(function () { /* dropdown just stays empty */ });
+    }).catch(function () {});
   }
 
-  // ---- 2. Load readings for every station being shown ----
+  // ?oids=12,15 -> station names (added to the URL stations).
+  function resolveOidParam() {
+    var raw = (params.get("oids") || "").split(/[,;+ ]/).map(function (x) { return parseInt(x, 10); })
+      .filter(function (x) { return !isNaN(x); });
+    if (!raw.length) { return Promise.resolve(); }
+    return esriRequest(CONFIG.pointsLayerUrl + "/query", {
+      query: { objectIds: raw.join(","), outFields: CONFIG.stationField, returnGeometry: false, f: "json" },
+      responseType: "json"
+    }).then(function (response) {
+      var feats = (response.data && response.data.features) || [];
+      urlStations = uniq(urlStations.concat(feats.map(function (f) { return f.attributes[CONFIG.stationField]; })
+        .filter(function (s) { return typeof s === "string"; })));
+    }).catch(function () {});
+  }
+
+  // ---- 3. Load readings for every station being shown ----
   var lastLoaded = { stations: [], missing: [] };
   var loadToken = 0;
+
+  function emptyMessage() {
+    return "Select monitoring points on the map, or pick a group above, to view their deformation data.";
+  }
 
   function refresh() {
     var stations = currentStations();
     if (stations.length === 0) {
-      toolbarEl.style.display = "none";
+      loadToken++;
+      lastLoaded = { stations: [], missing: [] };
       containerEl.innerHTML = "";
-      setStatus("Select a monitoring point on the map to view its deformation data.");
-      if (allStations.length) { renderToolbar({ stations: [], missing: [] }); }
+      setStatus(emptyMessage());
+      renderToolbar(lastLoaded);
       return;
     }
     var unknown = stations.filter(function (s) { return !resolveSeries(s); });
@@ -343,10 +374,10 @@ require([
 
     var myToken = ++loadToken;
     if (!containerEl.firstChild) {
-      setStatus("Loading readings for " + stations.join(", ") + "\u2026");
+      setStatus("Loading readings for " + (stations.length > 4 ? stations.length + " points" : stations.join(", ")) + "\u2026");
     }
     loadReadings(stations).then(function (result) {
-      if (myToken !== loadToken) { return; }   // a newer load started
+      if (myToken !== loadToken) { return; }
       result.missing = result.missing.concat(unknown);
       lastLoaded = result;
       if (result.stations.length === 0) {
@@ -382,7 +413,10 @@ require([
     }).catch(function () { return []; });
   }
 
-  // One points query + one related-records query for all stations at once.
+  // Related records are fetched a few points at a time, so a large group
+  // stays under the service's record limit (about 2,000 per request).
+  var RELATED_BATCH = 5;
+
   function loadReadings(stations) {
     var inList = stations.map(function (s) { return "'" + s.replace(/'/g, "''") + "'"; }).join(",");
     var oidToStation = {};
@@ -401,22 +435,25 @@ require([
         oidToStation[f.attributes.OBJECTID] = f.attributes[CONFIG.stationField];
       });
       var oids = Object.keys(oidToStation);
-      if (oids.length === 0) { return Promise.all([{ data: {} }, []]); }
-      return Promise.all([
-        esriRequest(CONFIG.pointsLayerUrl + "/queryRelatedRecords", {
+      var batches = [];
+      for (var i = 0; i < oids.length; i += RELATED_BATCH) {
+        batches.push(esriRequest(CONFIG.pointsLayerUrl + "/queryRelatedRecords", {
           query: {
-            objectIds: oids.join(","),
+            objectIds: oids.slice(i, i + RELATED_BATCH).join(","),
             relationshipId: CONFIG.relationshipId,
             outFields: "*",
             orderByFields: CONFIG.readingDateField + " ASC",
             f: "json"
           },
           responseType: "json"
-        }),
-        fetchAllDistinctDates()
-      ]);
+        }));
+      }
+      return Promise.all([Promise.all(batches), oids.length ? fetchAllDistinctDates() : []]);
     }).then(function (both) {
-      var groups = (both[0].data && both[0].data.relatedRecordGroups) || [];
+      var groups = [];
+      both[0].forEach(function (resp) {
+        groups = groups.concat((resp.data && resp.data.relatedRecordGroups) || []);
+      });
       var allDates = both[1];
       var byStation = {};
       groups.forEach(function (g) {
@@ -445,7 +482,7 @@ require([
           station: real,
           series: resolveSeries(real),
           readings: byStation[real.toUpperCase()] || [],
-          color: POINT_COLORS[result.stations.length % POINT_COLORS.length]
+          color: colorAt(i)   // index in the selection, so the map ring matches
         });
       });
 
@@ -463,53 +500,63 @@ require([
     });
   }
 
-  // ---- Point picker row ----
+  // ---- Toolbars: group buttons + selected-point chips ----
   function renderToolbar(result) {
+    renderGroupBar();
+
     toolbarEl.innerHTML = "";
+    var shown = result.stations.map(function (s) { return s.station; });
+    if (!shown.length && !allStations.length) { toolbarEl.style.display = "none"; return; }
     toolbarEl.style.display = "flex";
     var multi = result.stations.length > 1;
 
-    result.stations.forEach(function (st) {
-      var chip = document.createElement("span");
-      chip.className = "chip";
-      chip.style.color = multi ? st.color : C_TEXT;
-      var label = document.createElement("span");
-      label.textContent = st.station;
-      chip.appendChild(label);
+    if (result.stations.length > MAX_CHIPS) {
+      var sum = document.createElement("span");
+      sum.className = "chip";
+      sum.style.color = C_TEXT;
+      sum.style.paddingRight = "9px";
+      sum.textContent = result.stations.length + " points";
+      sum.title = shown.join(", ");
+      toolbarEl.appendChild(sum);
+    } else {
+      result.stations.forEach(function (st) {
+        var chip = document.createElement("span");
+        chip.className = "chip";
+        chip.style.color = multi ? st.color : C_TEXT;
+        var label = document.createElement("span");
+        label.textContent = st.station;
+        chip.appendChild(label);
 
-      var fromMap = isIn(urlStations, st.station);
-      var isPinned = isIn(pinned, st.station);
-      if (fromMap && !isPinned) {
-        var tag = document.createElement("span");
-        tag.className = "tag";
-        tag.textContent = "selected";
-        chip.appendChild(tag);
-        var keep = document.createElement("button");
-        keep.className = "keep";
-        keep.title = "Keep this point in the chart when you select another point on the map";
-        keep.textContent = "Keep";
-        keep.addEventListener("click", function () {
-          pinned = uniq(pinned.concat([st.station]));
-          savePinned(pinned);
-          renderToolbar(lastLoaded);
-        });
-        chip.appendChild(keep);
-      } else {
-        var rm = document.createElement("button");
-        rm.title = "Remove from chart";
-        rm.textContent = "\u00d7";
-        rm.addEventListener("click", function () {
-          pinned = pinned.filter(function (x) { return x.toUpperCase() !== st.station.toUpperCase(); });
-          urlStations = urlStations.filter(function (x) { return x.toUpperCase() !== st.station.toUpperCase(); });
-          savePinned(pinned);
-          refresh();
-        });
-        chip.appendChild(rm);
-      }
-      toolbarEl.appendChild(chip);
-    });
+        var fromUrl = isIn(urlStations, st.station) && !isIn(pinned, st.station);
+        if (fromUrl) {
+          var tag = document.createElement("span");
+          tag.className = "tag";
+          tag.textContent = "selected";
+          chip.appendChild(tag);
+          var keep = document.createElement("button");
+          keep.className = "keep";
+          keep.title = "Keep this point in the chart when you select another point on the map";
+          keep.textContent = "Keep";
+          keep.addEventListener("click", function () {
+            pinned = uniq(pinned.concat([st.station]));
+            savePinned();
+            renderToolbar(lastLoaded);
+          });
+          chip.appendChild(keep);
+        } else {
+          var rm = document.createElement("button");
+          rm.title = "Remove from chart";
+          rm.textContent = "\u00d7";
+          rm.addEventListener("click", function () {
+            urlStations = without(urlStations, st.station);
+            setSelection(without(pinned, st.station));
+          });
+          chip.appendChild(rm);
+        }
+        toolbarEl.appendChild(chip);
+      });
+    }
 
-    var shown = result.stations.map(function (s) { return s.station; });
     if (allStations.length && shown.length < MAX_POINTS) {
       var sel = document.createElement("select");
       var first = document.createElement("option");
@@ -525,22 +572,19 @@ require([
       });
       sel.addEventListener("change", function () {
         if (!sel.value) { return; }
-        pinned = uniq(pinned.concat([sel.value]));
-        savePinned(pinned);
-        refresh();
+        setSelection(pinned.concat([sel.value]));
       });
       toolbarEl.appendChild(sel);
     }
 
-    if (pinned.length) {
+    if (pinned.length || urlStations.length) {
       var clr = document.createElement("button");
-      clr.className = "clear";
+      clr.className = "btn";
       clr.textContent = "Clear";
-      clr.title = "Remove all kept and added points";
+      clr.title = "Remove all points from the chart";
       clr.addEventListener("click", function () {
-        pinned = [];
-        savePinned(pinned);
-        refresh();
+        urlStations = [];
+        setSelection([]);
       });
       toolbarEl.appendChild(clr);
     }
@@ -553,22 +597,73 @@ require([
     }
   }
 
-  // ---- 3. Draw the chart ----
+  // One button per point type (text before the "-": SMP, TMP, SWMP, ...).
+  // Click adds every point of that type; click again removes them.
+  function renderGroupBar() {
+    groupbarEl.innerHTML = "";
+    if (!allStations.length) { groupbarEl.style.display = "none"; return; }
+    groupbarEl.style.display = "flex";
+
+    var groups = {}, order = [];
+    allStations.forEach(function (s) {
+      var g = groupOf(s);
+      if (!groups[g]) { groups[g] = []; order.push(g); }
+      groups[g].push(s);
+    });
+    order.sort();
+
+    var lbl = document.createElement("span");
+    lbl.className = "lbl";
+    lbl.textContent = "Groups:";
+    groupbarEl.appendChild(lbl);
+
+    var cur = currentStations();
+    order.forEach(function (g) {
+      var members = groups[g];
+      var nIn = members.filter(function (s) { return isIn(cur, s); }).length;
+      var b = document.createElement("button");
+      b.className = "btn group" + (nIn === members.length ? " on" : (nIn > 0 ? " part" : ""));
+      b.textContent = g + " (" + members.length + ")";
+      b.title = nIn === members.length
+        ? "Remove all " + g + " points from the chart"
+        : "Add all " + g + " points to the chart";
+      b.addEventListener("click", function () {
+        var now = currentStations();
+        var allIn = members.every(function (s) { return isIn(now, s); });
+        var next = pinned.slice();
+        if (allIn) {
+          members.forEach(function (s) { next = without(next, s); urlStations = without(urlStations, s); });
+        } else {
+          next = next.concat(members);
+        }
+        setSelection(next);
+      });
+      groupbarEl.appendChild(b);
+    });
+  }
+
+  // ---- 4. Draw the chart ----
+  var lastDraw = null;
+  window.addEventListener("resize", function () {
+    clearTimeout(window.__defmonResize);
+    window.__defmonResize = setTimeout(function () {
+      if (lastDraw) { drawChart(lastDraw.stations, lastDraw.allDates); }
+    }, 150);
+  });
+
+
   function drawChart(stations, allDates) {
+    lastDraw = { stations: stations, allDates: allDates };
     var multi = stations.length > 1;
-    var W = containerEl.clientWidth || 1400;
+    var W = containerEl.clientWidth || 1000;
     var H = 298;
     var padL = 55, padR = 20, padT = 50, padB = 67;
 
-    // One entry per plotted line.
     var lines = [];
     stations.forEach(function (st) {
       st.series.forEach(function (sr) {
         lines.push({
-          st: st,
-          field: sr.field,
-          label: sr.label,
-          short: sr.short,
+          st: st, field: sr.field, label: sr.label, short: sr.short,
           color: multi ? st.color : sr.color,
           dash: multi ? DASH[sr.field] : null
         });
@@ -608,7 +703,6 @@ require([
       return (d.getUTCMonth() + 1) + "/" + d.getUTCDate() + "/" + String(d.getUTCFullYear()).slice(-2);
     }
 
-    // Each station's readings indexed by slot.
     stations.forEach(function (st) {
       st.bySlot = {};
       st.readings.forEach(function (r) {
@@ -640,14 +734,16 @@ require([
 
     addEl("rect", { x: 0, y: 0, width: W, height: H, fill: "#ffffff" });
 
-    // Title, top left
+    // Title
     var title = multi
       ? (stations.length <= 3 ? stations.map(function (s) { return s.station; }).join(" vs ")
                               : "Comparing " + stations.length + " points")
       : stations[0].station;
     addEl("text", { x: padL, y: 21, "font-size": 17, "font-weight": "bold", fill: C_TITLE }, title);
+    var titleRight = padL + textWidth(title, 17, true) + 24;
 
-    // Legend, top right: directions (one point) or point names (several).
+    // Legend, top right: directions (one point) or point names (several,
+    // only when they fit -- otherwise the colored chips above are the legend).
     var legendItems = [];
     if (multi) {
       legendItems = stations.map(function (st) { return { label: st.station, color: st.color }; });
@@ -660,13 +756,14 @@ require([
     legendItems.forEach(function (it, i) {
       total += textWidth(it.label, 14, true) + (i < legendItems.length - 1 ? gap : 0);
     });
-    var lx = (W - padR) - total;
-    legendItems.forEach(function (it) {
-      addEl("text", { x: lx, y: 21, "font-size": 14, "font-weight": "bold", fill: it.color }, it.label);
-      lx += textWidth(it.label, 14, true) + gap;
-    });
+    if ((W - padR) - total >= titleRight) {
+      var lx = (W - padR) - total;
+      legendItems.forEach(function (it) {
+        addEl("text", { x: lx, y: 21, "font-size": 14, "font-weight": "bold", fill: it.color }, it.label);
+        lx += textWidth(it.label, 14, true) + gap;
+      });
+    }
 
-    // Second row: baseline summary (one point) or line-style key (several).
     var POS_FIELDS = [
       { key: "Northing", short: "N" },
       { key: "Easting", short: "E" },
@@ -691,13 +788,12 @@ require([
       var usedFields = {};
       lines.forEach(function (ln) { usedFields[ln.field] = true; });
       if (usedFields.DeltaNorthing || usedFields.DeltaEasting) {
-        var keyItems = [
+        var kx = padL;
+        [
           { f: "DeltaElevation", label: "Elevation" },
           { f: "DeltaNorthing", label: "Northing" },
           { f: "DeltaEasting", label: "Easting" }
-        ].filter(function (k) { return usedFields[k.f]; });
-        var kx = padL;
-        keyItems.forEach(function (k) {
+        ].filter(function (k) { return usedFields[k.f]; }).forEach(function (k) {
           var attrs = { x1: kx, y1: 35, x2: kx + 22, y2: 35, stroke: C_TEXT, "stroke-width": 2 };
           if (DASH[k.f]) { attrs["stroke-dasharray"] = DASH[k.f]; }
           addEl("line", attrs);
@@ -729,7 +825,6 @@ require([
       }
     }
 
-    // Axes
     addEl("line", { x1: padL, y1: padT, x2: padL, y2: axisY, stroke: C_TEXT });
     addEl("line", { x1: padL, y1: axisY, x2: W - padR, y2: axisY, stroke: C_TEXT });
 
@@ -758,9 +853,11 @@ require([
       }
     }
 
-    // Lines + dots. Baseline readings are hollow rings.
+    // Lines + dots. Baseline readings are hollow rings. Lines get thinner
+    // as more points are compared.
     var dotR = Math.max(1.5, Math.min(3.5, slotW * 0.4));
-    if (multi) { dotR = Math.max(1.5, dotR - 0.5); }
+    if (multi) { dotR = Math.max(1.5, dotR - (stations.length > 8 ? 1.5 : 0.5)); }
+    var strokeW = stations.length > 8 ? 1.5 : 2;
     lines.forEach(function (ln) {
       var pts = "";
       for (var s = 0; s < totalSlots; s++) {
@@ -768,7 +865,7 @@ require([
         if (!r || !isNum(r.values[ln.field])) { continue; }
         pts += xForSlot(s) + "," + yForValue(clamp(r.values[ln.field])) + " ";
       }
-      var attrs = { points: pts, fill: "none", stroke: ln.color, "stroke-width": 2, "stroke-linejoin": "round" };
+      var attrs = { points: pts, fill: "none", stroke: ln.color, "stroke-width": strokeW, "stroke-linejoin": "round" };
       if (ln.dash) { attrs["stroke-dasharray"] = ln.dash; }
       addEl("polyline", attrs);
 
@@ -814,19 +911,26 @@ require([
         if (posLines.length) { out.push(""); out = out.concat(posLines); }
         return out.join("\n");
       }
-      stations.forEach(function (st) {
+      // Several points: largest delta first, capped so the box stays readable.
+      var rows = stations.map(function (st) {
         var rr = st.bySlot[slot];
-        if (!rr) { out.push(st.station + ":  no reading"); return; }
-        var parts = ["DeltaNorthing", "DeltaEasting", "DeltaElevation"]
-          .map(function (f) {
-            var sr = st.series.filter(function (x) { return x.field === f; })[0];
-            if (!sr) { return null; }
-            var v = rr.values[f];
-            return "\u0394" + sr.short + " " + (isNum(v) ? fmt2(v) : "n/a");
-          })
-          .filter(function (p) { return p; });
-        out.push(st.station + ":  " + parts.join("   ") + (rr.isBaseline ? "  (baseline)" : ""));
+        if (!rr) { return { text: st.station + ":  no reading", size: -1 }; }
+        var size = 0;
+        var parts = ["DeltaNorthing", "DeltaEasting", "DeltaElevation"].map(function (f) {
+          var sr = st.series.filter(function (x) { return x.field === f; })[0];
+          if (!sr) { return null; }
+          var v = rr.values[f];
+          if (isNum(v)) { size = Math.max(size, Math.abs(v)); }
+          return "\u0394" + sr.short + " " + (isNum(v) ? fmt2(v) : "n/a");
+        }).filter(function (p) { return p; });
+        return { text: st.station + ":  " + parts.join("   ") + (rr.isBaseline ? "  (baseline)" : ""), size: size };
       });
+      if (stations.length > MAX_TOOLTIP_ROWS) {
+        rows.sort(function (a, b) { return b.size - a.size; });
+      }
+      var extra = rows.length - MAX_TOOLTIP_ROWS;
+      rows.slice(0, MAX_TOOLTIP_ROWS).forEach(function (r) { out.push(r.text); });
+      if (extra > 0) { out.push("+ " + extra + " more (largest deltas shown)"); }
       return out.join("\n") + "\n(ft)";
     }
 
